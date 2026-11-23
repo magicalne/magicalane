@@ -2,10 +2,14 @@ use crate::{config::RelayTuning, connector::Connector};
 
 use super::{Result, conn::Connection};
 use log::{debug, info, trace};
+use std::time::Duration;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpListener,
 };
+
+/// Max wait for the first byte before giving up on a mixed-port client.
+const SNIFF_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub struct Server<C> {
     listener: TcpListener,
@@ -61,6 +65,11 @@ impl<C> Server<C> {
         self.relay = relay;
         self
     }
+
+    /// Bound address (port 0 in `new` picks an ephemeral one).
+    pub fn local_addr(&self) -> std::io::Result<std::net::SocketAddr> {
+        self.listener.local_addr()
+    }
 }
 impl<IO, C> Server<C>
 where
@@ -88,29 +97,29 @@ where
             let half_close = self.relay.half_close_duration();
             // Mixed port: peek the first byte — 0x05 => SOCKS5,
             // anything else that looks like an HTTP method => HTTP proxy.
-            let mut first = [0u8; 1];
-            let is_socks = match stream.peek(&mut first).await {
-                Ok(_) => first[0] == 0x05,
-                Err(_) => continue,
-            };
-            if !is_socks {
-                let connection = crate::httpin::handle_with_timeout(
-                    stream,
-                    connector,
-                    users.clone(),
-                    bandwidth,
-                    half_close,
-                );
-                tokio::spawn(async move {
+            // The peek MUST live in a spawned task: awaiting it inline lets
+            // a silent client (browser speculative pre-connect, bare TCP
+            // health probe) block the accept loop forever, wedging every
+            // later inbound (regression: gateway .90 socks5 died this way).
+            tokio::spawn(async move {
+                let mut first = [0u8; 1];
+                let is_socks =
+                    match tokio::time::timeout(SNIFF_TIMEOUT, stream.peek(&mut first)).await {
+                        Ok(Ok(_)) => first[0] == 0x05,
+                        // Silent or failed client: nothing to sniff — drop it.
+                        _ => return,
+                    };
+                if !is_socks {
+                    let connection = crate::httpin::handle_with_timeout(
+                        stream, connector, users, bandwidth, half_close,
+                    );
                     if let Err(err) = connection.await {
                         debug!("HTTP connection error: {:?}", err);
                     }
-                });
-                continue;
-            }
-            let connection = Connection::new(stream, connector, users, bandwidth)
-                .with_half_close_timeout(half_close);
-            tokio::spawn(async move {
+                    return;
+                }
+                let connection = Connection::new(stream, connector, users, bandwidth)
+                    .with_half_close_timeout(half_close);
                 if let Err(err) = connection.await {
                     debug!("Connection error: {:?}", err);
                 }

@@ -145,6 +145,8 @@ impl Default for KcpTuning {
 /// receive_window = 16777216
 /// stream_receive_window = 8388608
 /// max_concurrent_bi_streams = 1024
+/// idle_timeout = 60         # seconds; drop a silent connection after this long
+/// keep_alive = 15           # seconds; ping an idle connection so it never hits idle_timeout
 /// ```
 ///
 /// `max_concurrent_bi_streams` caps simultaneously open relay
@@ -152,6 +154,15 @@ impl Default for KcpTuning {
 /// bi-stream, so a LAN gateway serving several devices holds far more
 /// than quinn's stock 100; at the cap `open_bi` pends and every new
 /// connection silently hangs until older ones close. Default 1024.
+///
+/// `idle_timeout` / `keep_alive` keep the shared connection alive
+/// through long silent waits (LLM prefill, slow origins). quinn's
+/// stock 30 s idle timeout with no keep-alive tears the connection —
+/// and every tunneled TCP flow on it — down whenever no packet is
+/// *received* for 30 s, even though both peers are fine. Defaults:
+/// 60 s / 15 s. The effective idle timeout is the smaller of the two
+/// peers' values, so a server on an older binary still benefits from
+/// the client's keep-alive pings.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct QuicTuning {
     #[serde(default)]
@@ -164,6 +175,14 @@ pub struct QuicTuning {
     pub stream_receive_window: Option<u64>,
     #[serde(default)]
     pub max_concurrent_bi_streams: Option<u32>,
+    /// Seconds without a received packet before the connection is
+    /// considered lost. Default 60.
+    #[serde(default)]
+    pub idle_timeout: Option<u64>,
+    /// Seconds of silence between keep-alive pings. Default 15.
+    /// `0` disables keep-alives.
+    #[serde(default)]
+    pub keep_alive: Option<u64>,
 }
 
 impl QuicTuning {

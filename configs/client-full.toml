@@ -56,6 +56,13 @@ congestion = "bbr"          # cubic (default) | bbr | new-reno
 # receive_window = 16777216
 # stream_receive_window = 8388608
 # max_concurrent_bi_streams = 1024  # open relays per conn; stock 100 stalls gateways
+# Liveness of the shared connection. quinn's stock 30 s idle timeout
+# with no keep-alive tore the tunnel down whenever nothing was
+# *received* for 30 s (LLM prefill, slow origins), killing every flow
+# on it. Keep-alive pings keep both peers' timers reset; idle_timeout
+# is how long a silent, unanswered connection is kept around.
+idle_timeout = 60           # seconds (default 60)
+keep_alive = 15             # seconds (default 15); 0 disables
 
 [tuning.relay]
 half_close_timeout = 60     # idle seconds after first FIN/EOF before teardown (0 = off)

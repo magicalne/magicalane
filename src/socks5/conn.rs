@@ -257,6 +257,7 @@ enum ConnState<IO, C, O> {
 #[pin_project::pin_project]
 pub struct Connection<IO, C, O> {
     bandwidth: usize,
+    half_close_timeout: Option<std::time::Duration>,
     #[pin]
     state: ConnState<IO, C, O>,
 }
@@ -271,8 +272,14 @@ where
         let connecting = Connecting::new(io, connector, users);
         Self {
             bandwidth,
+            half_close_timeout: crate::config::RelayTuning::default().half_close_duration(),
             state: ConnState::Connecting(connecting),
         }
+    }
+
+    pub fn with_half_close_timeout(mut self, timeout: Option<std::time::Duration>) -> Self {
+        self.half_close_timeout = timeout;
+        self
     }
 }
 
@@ -286,12 +293,15 @@ where
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let bandwidth = self.bandwidth;
+        let half_close_timeout = self.half_close_timeout;
         let mut me = self.project();
         loop {
             match me.state.as_mut().project() {
                 ConnStateProj::Connecting(connecting) => {
                     let (i, o) = ready!(connecting.poll_inner(cx))?;
-                    let proxy = Proxy::new(i, o, bandwidth);
+                    let proxy = Proxy::new(i, o, bandwidth)
+                        .with_half_close_timeout(half_close_timeout)
+                        .with_label("socks5");
                     me.state.set(ConnState::Connected(proxy));
                 }
                 ConnStateProj::Connected(mut proxy) => {

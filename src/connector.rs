@@ -10,6 +10,7 @@ use tokio::{
 };
 
 use crate::{
+    config::RelayTuning,
     quic::{self, stream::QuicStream},
     socks5::proto::Addr,
 };
@@ -17,6 +18,96 @@ use crate::{
 /// SO_MARK value stamped on direct-connector sockets so the mangle
 /// chains can exclude our own outbound traffic from re-interception.
 pub const SO_MARK_DIRECT: libc::c_int = 0x2A2;
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "tvos",
+    target_os = "watchos"
+))]
+const TCP_KEEPALIVE_IDLE: libc::c_int = libc::TCP_KEEPALIVE;
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "tvos",
+    target_os = "watchos"
+)))]
+const TCP_KEEPALIVE_IDLE: libc::c_int = libc::TCP_KEEPIDLE;
+
+fn setsockopt_int(
+    fd: libc::c_int,
+    level: libc::c_int,
+    opt: libc::c_int,
+    val: libc::c_int,
+) -> io::Result<()> {
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            level,
+            opt,
+            &val as *const _ as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if rc != 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+/// Apply `SO_KEEPALIVE` with explicit idle / interval / probe-count
+/// parameters from `[tuning.relay]` (`keepalive_idle == 0` disables it).
+///
+/// Uses raw `setsockopt` for the same reason as `set_socket_mark`:
+/// `socket2` gates `TcpKeepalive::with_retries` behind its `"all"` feature.
+pub fn apply_tcp_keepalive<S: std::os::unix::io::AsRawFd>(
+    sock: &S,
+    relay: &RelayTuning,
+) -> io::Result<()> {
+    let fd = sock.as_raw_fd();
+    if relay.keepalive_idle == 0 {
+        return setsockopt_int(fd, libc::SOL_SOCKET, libc::SO_KEEPALIVE, 0);
+    }
+    setsockopt_int(fd, libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1)?;
+    let idle = relay.keepalive_idle.clamp(1, 32767) as libc::c_int;
+    let intvl = relay.keepalive_interval.clamp(1, 32767) as libc::c_int;
+    let cnt = relay.keepalive_retries.clamp(1, 127) as libc::c_int;
+    setsockopt_int(fd, libc::IPPROTO_TCP, TCP_KEEPALIVE_IDLE, idle)?;
+    setsockopt_int(fd, libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, intvl)?;
+    setsockopt_int(fd, libc::IPPROTO_TCP, libc::TCP_KEEPCNT, cnt)?;
+    Ok(())
+}
+
+/// Read `(so_keepalive, idle_secs, interval_secs, retries)` back from the kernel.
+pub fn read_tcp_keepalive<S: std::os::unix::io::AsRawFd>(
+    sock: &S,
+) -> io::Result<(bool, u64, u64, u32)> {
+    fn getsockopt_int(fd: libc::c_int, level: libc::c_int, opt: libc::c_int) -> io::Result<i32> {
+        let mut val: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                fd,
+                level,
+                opt,
+                &mut val as *mut _ as *mut libc::c_void,
+                &mut len,
+            )
+        };
+        if rc != 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(val)
+        }
+    }
+    let fd = sock.as_raw_fd();
+    let on = getsockopt_int(fd, libc::SOL_SOCKET, libc::SO_KEEPALIVE)? != 0;
+    let idle = getsockopt_int(fd, libc::IPPROTO_TCP, TCP_KEEPALIVE_IDLE)? as u64;
+    let intvl = getsockopt_int(fd, libc::IPPROTO_TCP, libc::TCP_KEEPINTVL)? as u64;
+    let cnt = getsockopt_int(fd, libc::IPPROTO_TCP, libc::TCP_KEEPCNT)? as u32;
+    Ok((on, idle, intvl, cnt))
+}
 
 pub trait Connector: Clone {
     type Connection: AsyncRead + AsyncWrite + Unpin;
@@ -30,13 +121,20 @@ pub trait Connector: Clone {
 #[derive(Clone, Default)]
 pub struct LocalConnector {
     resolver: Option<std::sync::Arc<crate::dns::resolve::Resolver>>,
+    relay: RelayTuning,
 }
 
 impl LocalConnector {
     pub fn new(resolver: std::sync::Arc<crate::dns::resolve::Resolver>) -> Self {
         Self {
             resolver: Some(resolver),
+            relay: RelayTuning::default(),
         }
+    }
+
+    pub fn with_relay_tuning(mut self, relay: RelayTuning) -> Self {
+        self.relay = relay;
+        self
     }
 }
 
@@ -45,20 +143,25 @@ impl Connector for LocalConnector {
 
     fn connect(&mut self, a: Addr) -> BoxFuture<'static, io::Result<Self::Connection>> {
         let resolver = self.resolver.clone();
+        let relay = self.relay;
         Box::pin(async move {
-            match a {
-                Addr::SocketAddr(addr) => TcpStream::connect(addr).await,
+            let stream = match a {
+                Addr::SocketAddr(addr) => TcpStream::connect(addr).await?,
                 Addr::DomainName(host, port) => {
                     let host = String::from_utf8_lossy(&host).into_owned();
                     match resolver {
                         Some(r) => {
                             let addrs = r.resolve(&host, port).await?;
-                            connect_first(&addrs).await
+                            connect_first(&addrs).await?
                         }
-                        None => TcpStream::connect((host.as_str(), port)).await,
+                        None => TcpStream::connect((host.as_str(), port)).await?,
                     }
                 }
+            };
+            if let Err(e) = apply_tcp_keepalive(&stream, &relay) {
+                debug!("local: set tcp keepalive failed: {e}");
             }
+            Ok(stream)
         })
     }
 }
@@ -86,6 +189,7 @@ pub struct DirectConnector {
     /// Layered resolver: cache -> /etc/hosts -> racing upstream probes.
     /// Upstream sockets are SO_MARK'd so interception rules pass them.
     resolver: std::sync::Arc<crate::dns::resolve::Resolver>,
+    relay: RelayTuning,
 }
 
 impl DirectConnector {
@@ -98,7 +202,17 @@ impl DirectConnector {
         };
         Self {
             resolver: std::sync::Arc::new(crate::dns::resolve::Resolver::new(list, None)),
+            relay: RelayTuning::default(),
         }
+    }
+
+    pub fn with_relay_tuning(mut self, relay: RelayTuning) -> Self {
+        self.relay = relay;
+        self
+    }
+
+    pub fn relay_tuning(&self) -> RelayTuning {
+        self.relay
     }
 
     pub async fn resolve(&self, host: &str, port: u16) -> io::Result<Vec<std::net::SocketAddr>> {
@@ -137,12 +251,13 @@ impl Connector for DirectConnector {
 
     fn connect(&mut self, a: Addr) -> BoxFuture<'static, io::Result<Self::Connection>> {
         let resolver = self.resolver.clone();
+        let relay = self.relay;
         Box::pin(async move {
             match a {
-                Addr::SocketAddr(addr) => connect_marked(&[addr]).await,
+                Addr::SocketAddr(addr) => connect_marked(&[addr], &relay).await,
                 Addr::DomainName(host, port) => {
                     let host = String::from_utf8_lossy(&host).into_owned();
-                    let this = DirectConnector { resolver };
+                    let this = DirectConnector { resolver, relay };
                     let addrs = this.resolve(&host, port).await?;
                     if addrs.is_empty() {
                         return Err(io::Error::new(io::ErrorKind::NotFound, "no addresses"));
@@ -153,7 +268,7 @@ impl Connector for DirectConnector {
                         .map(|a| std::net::SocketAddr::new(a.ip(), port))
                         .collect();
                     debug!("direct: {host}:{port} -> {addrs:?}");
-                    connect_marked(&addrs).await
+                    connect_marked(&addrs, &relay).await
                 }
             }
         })
@@ -161,10 +276,13 @@ impl Connector for DirectConnector {
 }
 
 /// Connect to the first reachable address; socket carries SO_MARK_DIRECT.
-async fn connect_marked(addrs: &[std::net::SocketAddr]) -> io::Result<TcpStream> {
+async fn connect_marked(
+    addrs: &[std::net::SocketAddr],
+    relay: &RelayTuning,
+) -> io::Result<TcpStream> {
     let mut last = io::Error::new(io::ErrorKind::AddrNotAvailable, "no addresses to try");
     for addr in addrs {
-        match tcp_stream_marked(*addr).await {
+        match tcp_stream_marked(*addr, relay).await {
             Ok(s) => return Ok(s),
             Err(e) => last = e,
         }
@@ -174,7 +292,10 @@ async fn connect_marked(addrs: &[std::net::SocketAddr]) -> io::Result<TcpStream>
 
 /// TcpStream::connect equivalent with SO_MARK set before connect(2).
 /// Handles the EINPROGRESS dance for non-blocking connects.
-async fn tcp_stream_marked(addr: std::net::SocketAddr) -> io::Result<TcpStream> {
+async fn tcp_stream_marked(
+    addr: std::net::SocketAddr,
+    relay: &RelayTuning,
+) -> io::Result<TcpStream> {
     use socket2::{Domain, Protocol, Socket, Type};
     use std::time::Duration;
     let domain = match addr {
@@ -187,7 +308,7 @@ async fn tcp_stream_marked(addr: std::net::SocketAddr) -> io::Result<TcpStream> 
         warn!("direct: SO_MARK failed (routing may loop): {e}");
     }
     socket.set_nonblocking(true)?;
-    socket.set_keepalive(true)?;
+    apply_tcp_keepalive(&socket, relay)?;
     match socket.connect(&addr.into()) {
         Ok(()) => Ok(TcpStream::from_std(socket.into())?),
         Err(e)
@@ -242,5 +363,53 @@ impl Connector for QuicConnector {
         let client = self.quic_client.clone();
         let stream = client.open_bi(a);
         Box::pin(stream)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn local_and_direct_connectors_set_explicit_keepalive() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((s, _)) = listener.accept().await {
+                held.push(s);
+            }
+        });
+
+        // Default tuning on LocalConnector: 60s / 15s / 5.
+        let mut local_def = LocalConnector::default();
+        let s = local_def.connect(Addr::SocketAddr(addr)).await.unwrap();
+        assert_eq!(read_tcp_keepalive(&s).unwrap(), (true, 60, 15, 5));
+
+        // Custom tuning on LocalConnector.
+        let custom = RelayTuning {
+            half_close_timeout: 30,
+            keepalive_idle: 25,
+            keepalive_interval: 7,
+            keepalive_retries: 3,
+        };
+        let mut local_custom = LocalConnector::default().with_relay_tuning(custom);
+        let s = local_custom.connect(Addr::SocketAddr(addr)).await.unwrap();
+        assert_eq!(read_tcp_keepalive(&s).unwrap(), (true, 25, 7, 3));
+
+        // Custom tuning on DirectConnector (Remote::Direct path).
+        let mut direct = DirectConnector::new(None).with_relay_tuning(custom);
+        let s = direct.connect(Addr::SocketAddr(addr)).await.unwrap();
+        assert_eq!(read_tcp_keepalive(&s).unwrap(), (true, 25, 7, 3));
+
+        // Disabled keepalive (keepalive_idle = 0).
+        let off = RelayTuning {
+            keepalive_idle: 0,
+            ..RelayTuning::default()
+        };
+        let mut local_off = LocalConnector::default().with_relay_tuning(off);
+        let s = local_off.connect(Addr::SocketAddr(addr)).await.unwrap();
+        assert!(!read_tcp_keepalive(&s).unwrap().0);
     }
 }

@@ -21,10 +21,31 @@ const MAX_HEAD: usize = 16 * 1024;
 /// Serve one HTTP-proxy connection to completion. `users`: when
 /// non-empty, Proxy-Authorization (Basic) is required.
 pub async fn handle<C, IO>(
+    stream: TcpStream,
+    connector: C,
+    users: Vec<(String, String)>,
+    bandwidth: usize,
+) -> io::Result<()>
+where
+    C: Connector<Connection = IO> + Send + 'static + Clone,
+    IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    handle_with_timeout(
+        stream,
+        connector,
+        users,
+        bandwidth,
+        crate::config::RelayTuning::default().half_close_duration(),
+    )
+    .await
+}
+
+pub async fn handle_with_timeout<C, IO>(
     mut stream: TcpStream,
     mut connector: C,
     users: Vec<(String, String)>,
     bandwidth: usize,
+    half_close_timeout: Option<std::time::Duration>,
 ) -> io::Result<()>
 where
     C: Connector<Connection = IO> + Send + 'static + Clone,
@@ -115,7 +136,9 @@ where
             .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
             .await?;
         stream.flush().await?;
-        let proxy = Proxy::new(stream, remote, bandwidth);
+        let proxy = Proxy::new(stream, remote, bandwidth)
+            .with_half_close_timeout(half_close_timeout)
+            .with_label("httpin");
         let _ = std::pin::pin!(proxy).await;
         return Ok(());
     }
@@ -181,7 +204,9 @@ where
     }
     remote.write_all(&out).await?;
     remote.flush().await?;
-    let proxy = Proxy::new(stream, remote, bandwidth);
+    let proxy = Proxy::new(stream, remote, bandwidth)
+        .with_half_close_timeout(half_close_timeout)
+        .with_label("httpin");
     let _ = std::pin::pin!(proxy).await;
     Ok(())
 }

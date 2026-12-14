@@ -145,6 +145,36 @@ intercepted.
    un-intercepted packets addressed to it arrive there via normal UDP
    demux. Regression: `env/tests/041-reg-udp-self-loop.sh`.
 
+## Relay socket lifecycle (half-close bound + TCP keepalive)
+
+`Proxy` (`src/proxy.rs`) relays TCP streams across all transports on both
+the gateway client (`tproxy`, `Remote::Direct`, `socks5`/`httpin`, `tun`)
+and the server (`LocalConnector`). Without a bound after the first `FIN`,
+any peer that vanishes or never closes its half pins a `CLOSE-WAIT` or
+`FIN-WAIT-2` socket, its tunnel stream, and its relay task for the life of
+the shared tunnel connection (~100 stuck fds/day in the 2026-12 `EMFILE`
+outage, issue #31).
+
+Two defenses (`[tuning.relay]` on both server and client):
+
+- **Idle-based half-close grace** (`half_close_timeout = 60`, `0` = off):
+  armed *only* after one direction reaches EOF. Any read/write progress on
+  the remaining direction resets the timer, so half-closed requests waiting
+  on streaming responses complete normally, and full-duplex idle connections
+  (neither half at EOF) never arm it at all.
+- **Explicit TCP keepalive** (`keepalive_idle = 60`,
+  `keepalive_interval = 15`, `keepalive_retries = 5`; `keepalive_idle = 0`
+  disables): set via `apply_tcp_keepalive` (`src/connector.rs`) on server
+  outbound sockets (`LocalConnector`), gateway `tproxy`-accepted sockets
+  (v4 + v6), `DirectConnector` / `Remote::Direct` sockets, and local
+  SOCKS5/HTTP sockets so silently dead peers fail out with `ETIMEDOUT` in
+  ~2 minutes instead of the kernel's 2-hour stock timer.
+- **Observability**: forced teardowns emit a rate-limited `INFO` line
+  (`relay[<side>]: forced half-close teardown state=... remaining=... age=...`)
+  and increment `half_close_teardowns` (also reported alongside
+  `active_relays` when `MAGICALANE_DEBUG_COUNTERS=1`). Regression:
+  `env/tests/045-reg-relay-half-close-leak.sh`.
+
 ## Debugging (field-tested; what works and what lies)
 
 - **`/proc/net/nf_conntrack`** (or `conntrack -L`) is ground truth for

@@ -12,3 +12,10 @@ kind = { Server = { port = 4433, ca = "/etc/magicalane/certs/server.pem", key = 
 # [dns]
 # upstream = ["1.1.1.1:53", "8.8.8.8:53"]
 # cache_size = 4096
+
+# Optional: TCP relay half-close grace & kernel keepalive ([tuning.relay]).
+# [tuning.relay]
+# half_close_timeout = 60
+# keepalive_idle = 60
+# keepalive_interval = 15
+# keepalive_retries = 5

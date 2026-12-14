@@ -30,6 +30,7 @@ pub struct Stream<IO, C, O> {
     state: State,
     proxy: Option<Proxy<IO, O>>,
     bandwidth: usize,
+    half_close_timeout: Option<std::time::Duration>,
     /// The addr-response flag byte has been written; only flush may re-poll.
     addr_res_written: bool,
 }
@@ -50,8 +51,14 @@ where
             state: State::ReadAddrReq,
             proxy: None,
             bandwidth,
+            half_close_timeout: crate::config::RelayTuning::default().half_close_duration(),
             addr_res_written: false,
         }
+    }
+
+    pub fn with_half_close_timeout(mut self, timeout: Option<std::time::Duration>) -> Self {
+        self.half_close_timeout = timeout;
+        self
     }
 
     fn poll_read_addr(&mut self, cx: &mut Context<'_>) -> Poll<Result<()>> {
@@ -172,12 +179,15 @@ where
                     let src = me.io.take().unwrap();
                     let dst = me.remote.take().unwrap();
                     let bandwidth = me.bandwidth;
-                    let proxy = Proxy::new(src, dst, bandwidth);
+                    let proxy = Proxy::new(src, dst, bandwidth)
+                        .with_half_close_timeout(me.half_close_timeout)
+                        .with_label("server");
                     me.proxy = Some(proxy);
                     me.state = State::Proxy;
                 }
                 State::Proxy => {
                     ready!(Pin::new(&mut me.proxy).as_pin_mut().unwrap().poll(cx))?;
+                    me.proxy = None;
                     return Poll::Ready(Ok(()));
                 }
             }

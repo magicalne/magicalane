@@ -10,7 +10,7 @@ use tokio::{
 };
 
 use crate::{
-    connector::Connector, error::Result, load_private_cert, load_private_key,
+    config::RelayTuning, connector::Connector, error::Result, load_private_cert, load_private_key,
     quic::server::stream::Stream,
 };
 
@@ -26,6 +26,7 @@ pub struct Server<C> {
     passwd: Vec<u8>,
     bandwidth: usize,
     port: u16,
+    relay: RelayTuning,
 }
 
 impl<C> Server<C> {
@@ -59,7 +60,13 @@ impl<C> Server<C> {
             passwd: passwd.into_bytes(),
             bandwidth,
             port,
+            relay: RelayTuning::default(),
         })
+    }
+
+    pub fn with_relay_tuning(mut self, relay: RelayTuning) -> Self {
+        self.relay = relay;
+        self
     }
 
     pub async fn run(self) -> Result<()>
@@ -79,12 +86,16 @@ impl<C> Server<C> {
                 }
             };
             tcp.set_nodelay(true).ok();
+            let _ = crate::connector::apply_tcp_keepalive(&tcp, &self.relay);
             let connector = self.connector.clone();
             let acceptor = self.acceptor.clone();
             let passwd = self.passwd.clone();
             let bandwidth = self.bandwidth;
+            let half_close = self.relay.half_close_duration();
             tokio::spawn(async move {
-                if let Err(err) = handle_conn(tcp, acceptor, connector, passwd, bandwidth).await {
+                if let Err(err) =
+                    handle_conn(tcp, acceptor, connector, passwd, bandwidth, half_close).await
+                {
                     trace!("tcp-transport {peer} error: {err}");
                 }
             });
@@ -98,6 +109,7 @@ async fn handle_conn<C>(
     connector: C,
     passwd: Vec<u8>,
     bandwidth: usize,
+    half_close: Option<Duration>,
 ) -> std::io::Result<()>
 where
     C: Connector + Clone + Send + 'static,
@@ -115,9 +127,9 @@ where
                 .map_err(|_| {
                     std::io::Error::new(std::io::ErrorKind::TimedOut, "handshake timeout")
                 })??;
-            auth_and_relay(tls, connector, passwd, bandwidth).await
+            auth_and_relay(tls, connector, passwd, bandwidth, half_close).await
         }
-        None => auth_and_relay(tcp, connector, passwd, bandwidth).await,
+        None => auth_and_relay(tcp, connector, passwd, bandwidth, half_close).await,
     }
 }
 
@@ -126,6 +138,7 @@ async fn auth_and_relay<IO, C>(
     connector: C,
     passwd: Vec<u8>,
     bandwidth: usize,
+    half_close: Option<Duration>,
 ) -> std::io::Result<()>
 where
     IO: AsyncRead + AsyncWrite + Unpin,
@@ -150,7 +163,7 @@ where
         return Ok(());
     }
     // Reuse the generic relay machine: reads Addr, connects, replies flag.
-    let stream = Stream::new(io, connector, bandwidth);
+    let stream = Stream::new(io, connector, bandwidth).with_half_close_timeout(half_close);
     stream
         .await
         .map_err(|e| std::io::Error::other(e.to_string()))

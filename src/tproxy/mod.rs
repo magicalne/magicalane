@@ -138,6 +138,7 @@ pub async fn serve(
                     warn!("tproxy: dropped self-destined conn to {dst}");
                     continue;
                 }
+                configure_accepted_socket(&stream, &router.direct.relay_tuning());
                 let pool = pool.clone();
                 let router = router.clone();
                 log::info!("tproxy accepted conn, original dst {dst}");
@@ -213,6 +214,15 @@ where
     }
 }
 
+pub(crate) fn configure_accepted_socket(
+    stream: &tokio::net::TcpStream,
+    relay: &crate::config::RelayTuning,
+) {
+    if let Err(e) = crate::connector::apply_tcp_keepalive(stream, relay) {
+        warn!("tproxy: set tcp keepalive failed: {e}");
+    }
+}
+
 async fn relay(
     client: tokio::net::TcpStream,
     dst: SocketAddr,
@@ -220,6 +230,8 @@ async fn relay(
     router: TproxyRouter,
     bandwidth: usize,
 ) -> io::Result<()> {
+    let relay_tuning = router.direct.relay_tuning();
+    let half_close = relay_tuning.half_close_duration();
     let (addr, decision) = router.route(dst);
     let proxy = match decision.action {
         Action::Proxy => {
@@ -232,6 +244,8 @@ async fn relay(
                 .await
                 .map_err(|e| io::Error::other(e.to_string()))?;
             Proxy::new(client, Remote::Tunnel(tunnel), bandwidth)
+                .with_half_close_timeout(half_close)
+                .with_label("tproxy")
         }
         Action::Direct => {
             log::info!("tproxy relay {dst}: direct via {addr:?}");
@@ -240,7 +254,10 @@ async fn relay(
                 .connect(addr)
                 .await
                 .map_err(|e| io::Error::other(e.to_string()))?;
+            let _ = crate::connector::apply_tcp_keepalive(&out, &relay_tuning);
             Proxy::new(client, Remote::Direct(out), bandwidth)
+                .with_half_close_timeout(half_close)
+                .with_label("tproxy")
         }
     };
     let _ = std::pin::pin!(proxy).await;
@@ -324,6 +341,7 @@ pub async fn serve6(
                     warn!("tproxy6: dropped self-destined conn to {dst}");
                     continue;
                 }
+                configure_accepted_socket(&stream, &router.direct.relay_tuning());
                 let pool = pool.clone();
                 let router = router.clone();
                 log::info!("tproxy6 accepted conn, original dst {dst}");
@@ -394,4 +412,38 @@ pub fn original_dst(stream: &tokio::net::TcpStream) -> io::Result<SocketAddr> {
         IpAddr::V4(Ipv4Addr::from(u32::from_be(addr.sin_addr.s_addr))),
         u16::from_be(addr.sin_port),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::RelayTuning;
+    use crate::connector::read_tcp_keepalive;
+
+    #[tokio::test]
+    async fn tproxy_accepted_and_direct_sockets_set_explicit_keepalive() {
+        let tuning = RelayTuning {
+            half_close_timeout: 45,
+            keepalive_idle: 20,
+            keepalive_interval: 5,
+            keepalive_retries: 4,
+        };
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let client_fut = tokio::net::TcpStream::connect(addr);
+        let (accepted_res, client_res) = tokio::join!(listener.accept(), client_fut);
+        let (accepted, _) = accepted_res.unwrap();
+        let _client = client_res.unwrap();
+
+        configure_accepted_socket(&accepted, &tuning);
+        assert_eq!(read_tcp_keepalive(&accepted).unwrap(), (true, 20, 5, 4));
+
+        // Remote::Direct socket produced by DirectConnector carries the same options.
+        let mut direct = DirectConnector::new(None).with_relay_tuning(tuning);
+        let accept_bg = tokio::spawn(async move { listener.accept().await.unwrap() });
+        let out = direct.connect(Addr::SocketAddr(addr)).await.unwrap();
+        let _srv = accept_bg.await.unwrap();
+        assert_eq!(read_tcp_keepalive(&out).unwrap(), (true, 20, 5, 4));
+    }
 }

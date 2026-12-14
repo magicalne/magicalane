@@ -1,4 +1,4 @@
-use crate::connector::Connector;
+use crate::{config::RelayTuning, connector::Connector};
 
 use super::{Result, conn::Connection};
 use log::{debug, info, trace};
@@ -13,6 +13,7 @@ pub struct Server<C> {
     bandwidth: usize,
     /// user:pass entries; empty = no auth.
     users: Vec<(String, String)>,
+    relay: RelayTuning,
 }
 
 impl<C> Server<C> {
@@ -52,7 +53,13 @@ impl<C> Server<C> {
             connector,
             bandwidth,
             users,
+            relay: RelayTuning::default(),
         })
+    }
+
+    pub fn with_relay_tuning(mut self, relay: RelayTuning) -> Self {
+        self.relay = relay;
+        self
     }
 }
 impl<IO, C> Server<C>
@@ -74,9 +81,11 @@ where
                 }
             };
             trace!("Accept addr: {:?}", addr);
+            let _ = crate::connector::apply_tcp_keepalive(&stream, &self.relay);
             let connector = self.connector.clone();
             let users = self.users.clone();
             let bandwidth = self.bandwidth;
+            let half_close = self.relay.half_close_duration();
             // Mixed port: peek the first byte — 0x05 => SOCKS5,
             // anything else that looks like an HTTP method => HTTP proxy.
             let mut first = [0u8; 1];
@@ -85,7 +94,13 @@ where
                 Err(_) => continue,
             };
             if !is_socks {
-                let connection = crate::httpin::handle(stream, connector, users.clone(), bandwidth);
+                let connection = crate::httpin::handle_with_timeout(
+                    stream,
+                    connector,
+                    users.clone(),
+                    bandwidth,
+                    half_close,
+                );
                 tokio::spawn(async move {
                     if let Err(err) = connection.await {
                         debug!("HTTP connection error: {:?}", err);
@@ -93,7 +108,8 @@ where
                 });
                 continue;
             }
-            let connection = Connection::new(stream, connector, users, bandwidth);
+            let connection = Connection::new(stream, connector, users, bandwidth)
+                .with_half_close_timeout(half_close);
             tokio::spawn(async move {
                 if let Err(err) = connection.await {
                     debug!("Connection error: {:?}", err);

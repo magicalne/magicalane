@@ -120,10 +120,12 @@ async fn start_with_config(config: Config, config_path: Option<String>) -> Resul
             let protocol = Protocol::from_opt(&protocol)
                 .with_context(|| "unknown protocol (expected \"quic\", \"kcp\" or \"tcp\")")?;
             let tls = tls.unwrap_or(true);
+            let relay_tuning = tuning.relay.unwrap_or_default();
             match protocol {
                 Protocol::Quic => {
                     let connector =
-                        lib::dispatch::DispatchConnector::with_resolver(resolver.clone());
+                        lib::dispatch::DispatchConnector::with_resolver(resolver.clone())
+                            .with_relay_tuning(relay_tuning);
                     let key_cert = match (key, ca) {
                         (Some(key), Some(cert)) => (key.into(), cert.into()),
                         (_, _) => generate_key_and_cert_pem("tls", "org", "examples")?,
@@ -135,12 +137,14 @@ async fn start_with_config(config: Config, config_path: Option<String>) -> Resul
                         password,
                         bandwidth,
                         tuning.quic.clone(),
-                    )?;
+                    )?
+                    .with_relay_tuning(relay_tuning);
                     server.run().await?;
                 }
                 Protocol::Kcp => {
                     let connector =
-                        lib::dispatch::DispatchConnector::with_resolver(resolver.clone());
+                        lib::dispatch::DispatchConnector::with_resolver(resolver.clone())
+                            .with_relay_tuning(relay_tuning);
                     let key_cert = match (key, ca) {
                         (Some(key), Some(cert)) => (key.into(), cert.into()),
                         (_, _) => generate_key_and_cert_pem("tls", "org", "examples")?,
@@ -153,19 +157,22 @@ async fn start_with_config(config: Config, config_path: Option<String>) -> Resul
                         bandwidth,
                         tls,
                         tuning.kcp.clone(),
-                    )?;
+                    )?
+                    .with_relay_tuning(relay_tuning);
                     server.run().await?;
                 }
                 Protocol::Tcp => {
                     let connector =
-                        lib::dispatch::DispatchConnector::with_resolver(resolver.clone());
+                        lib::dispatch::DispatchConnector::with_resolver(resolver.clone())
+                            .with_relay_tuning(relay_tuning);
                     let key_cert = match (key, ca) {
                         (Some(key), Some(cert)) => (key.into(), cert.into()),
                         (_, _) => generate_key_and_cert_pem("tls", "org", "examples")?,
                     };
                     let server = lib::tcp::listener::Server::new(
                         connector, key_cert, port, password, bandwidth, tls,
-                    )?;
+                    )?
+                    .with_relay_tuning(relay_tuning);
                     server.run().await?;
                 }
             }
@@ -333,6 +340,7 @@ async fn start_with_config(config: Config, config_path: Option<String>) -> Resul
                 );
             }
 
+            let relay_tuning = tuning.relay.unwrap_or_default();
             run_client(
                 pool,
                 socks5_port,
@@ -345,6 +353,7 @@ async fn start_with_config(config: Config, config_path: Option<String>) -> Resul
                 server_ips,
                 server_ip6s,
                 bandwidth,
+                relay_tuning,
             )
             .await?;
         }
@@ -368,6 +377,7 @@ async fn run_client(
     server_ips: Vec<std::net::Ipv4Addr>,
     server_ip6s: Vec<std::net::Ipv6Addr>,
     bandwidth: usize,
+    relay_tuning: lib::config::RelayTuning,
 ) -> Result<()> {
     use lib::config::TproxyMode;
     let mode = tproxy.mode();
@@ -388,7 +398,8 @@ async fn run_client(
     if !direct_dns.is_empty() {
         log::info!("routing: direct resolvers (racing): {direct_dns:?}");
     }
-    let direct = lib::connector::DirectConnector::new(Some(direct_dns));
+    let direct =
+        lib::connector::DirectConnector::new(Some(direct_dns)).with_relay_tuning(relay_tuning);
     let direct_resolver = direct.resolver();
     let engine = std::sync::Arc::new(engine);
     spawn_provider_tasks(
@@ -455,7 +466,8 @@ async fn run_client(
             pool.clone(),
             bandwidth,
         )
-        .await?;
+        .await?
+        .with_relay_tuning(relay_tuning);
         tokio::spawn(async move { socks.run().await });
         // Clean-exit contract: SIGTERM/SIGINT must remove the capture
         // routes (a SIGKILLed process leaves them behind — on macOS
@@ -555,7 +567,8 @@ async fn run_client(
         pool.clone(),
         bandwidth,
     )
-    .await?;
+    .await?
+    .with_relay_tuning(relay_tuning);
     let mut socks_task = tokio::spawn(async move { socks.run().await });
 
     if let Some(l) = tcp_listener {

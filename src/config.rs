@@ -13,11 +13,67 @@ pub struct Config {
     pub status: Option<StatusConfig>,
 }
 
-/// Transport tuning knobs (see `KcpTuning` / `QuicTuning`).
+/// Transport & relay tuning knobs (see `KcpTuning` / `QuicTuning` / `RelayTuning`).
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Tuning {
     pub kcp: Option<KcpTuning>,
     pub quic: Option<QuicTuning>,
+    pub relay: Option<RelayTuning>,
+}
+
+/// TCP relay lifecycle & dead-peer detection (`[tuning.relay]`).
+///
+/// Applies on both server and client (gateway tproxy, direct, socks5/http):
+///
+/// ```toml
+/// [tuning.relay]
+/// half_close_timeout = 60   # seconds idle after first FIN/EOF before teardown (0 = off)
+/// keepalive_idle = 60       # seconds idle before TCP keepalive probes start (0 = off)
+/// keepalive_interval = 15   # seconds between unacknowledged keepalive probes
+/// keepalive_retries = 5     # unacknowledged probes before the kernel drops the peer
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub struct RelayTuning {
+    #[serde(default = "d_half_close_timeout")]
+    pub half_close_timeout: u64,
+    #[serde(default = "d_keepalive_idle")]
+    pub keepalive_idle: u64,
+    #[serde(default = "d_keepalive_interval")]
+    pub keepalive_interval: u64,
+    #[serde(default = "d_keepalive_retries")]
+    pub keepalive_retries: u32,
+}
+
+fn d_half_close_timeout() -> u64 {
+    60
+}
+fn d_keepalive_idle() -> u64 {
+    60
+}
+fn d_keepalive_interval() -> u64 {
+    15
+}
+fn d_keepalive_retries() -> u32 {
+    5
+}
+
+impl Default for RelayTuning {
+    fn default() -> Self {
+        Self {
+            half_close_timeout: d_half_close_timeout(),
+            keepalive_idle: d_keepalive_idle(),
+            keepalive_interval: d_keepalive_interval(),
+            keepalive_retries: d_keepalive_retries(),
+        }
+    }
+}
+
+impl RelayTuning {
+    /// Idle grace on the remaining direction after the first EOF (`None` when 0).
+    pub fn half_close_duration(&self) -> Option<std::time::Duration> {
+        (self.half_close_timeout > 0)
+            .then(|| std::time::Duration::from_secs(self.half_close_timeout))
+    }
 }
 
 /// KCP parameters (mirrors kcp's classic tune knobs).
@@ -597,5 +653,35 @@ mod tests {
 
         let t = tproxy("mode = \"tproxy\"");
         assert!(!t.gateway() && !t.bypass_router());
+    }
+
+    #[test]
+    fn relay_tuning_defaults_and_overrides() {
+        let base = "password = \"x\"\nbandwidth = 65536\nverbose = true\nkind = { Server = { port = 4433 } }\n";
+        let cfg: Config = toml::from_str(base).unwrap();
+        let def = cfg.tuning.unwrap_or_default().relay.unwrap_or_default();
+        assert_eq!(def.half_close_timeout, 60);
+        assert_eq!(def.keepalive_idle, 60);
+        assert_eq!(def.keepalive_interval, 15);
+        assert_eq!(def.keepalive_retries, 5);
+        assert_eq!(
+            def.half_close_duration(),
+            Some(std::time::Duration::from_secs(60))
+        );
+
+        let partial = format!("{base}\n[tuning.relay]\nhalf_close_timeout = 15\n");
+        let cfg: Config = toml::from_str(&partial).unwrap();
+        let r = cfg.tuning.unwrap().relay.unwrap();
+        assert_eq!(r.half_close_timeout, 15);
+        assert_eq!(r.keepalive_idle, 60);
+        assert_eq!(r.keepalive_interval, 15);
+        assert_eq!(r.keepalive_retries, 5);
+
+        let disabled =
+            format!("{base}\n[tuning.relay]\nhalf_close_timeout = 0\nkeepalive_idle = 0\n");
+        let cfg: Config = toml::from_str(&disabled).unwrap();
+        let r = cfg.tuning.unwrap().relay.unwrap();
+        assert_eq!(r.half_close_duration(), None);
+        assert_eq!(r.keepalive_idle, 0);
     }
 }

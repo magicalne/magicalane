@@ -16,7 +16,7 @@ pub mod httpfetch;
 pub mod httpin;
 pub mod kcp;
 pub mod mem;
-pub(crate) mod proxy;
+pub mod proxy;
 pub mod quic;
 pub mod routing;
 pub mod socks5;

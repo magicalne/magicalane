@@ -17,7 +17,10 @@ use tokio::{
 };
 
 use crate::{
-    config::KcpTuning, connector::Connector, error::Result, load_private_cert, load_private_key,
+    config::{KcpTuning, RelayTuning},
+    connector::Connector,
+    error::Result,
+    load_private_cert, load_private_key,
     quic::server::stream::Stream,
 };
 
@@ -88,6 +91,7 @@ pub struct Server<C> {
     socket: Arc<UdpSocket>,
     routes: Route,
     tuning: KcpTuning,
+    relay: RelayTuning,
 }
 
 impl<C> Server<C> {
@@ -129,7 +133,13 @@ impl<C> Server<C> {
             socket,
             routes: Arc::new(StdMutex::new(HashMap::new())),
             tuning: tuning.unwrap_or_default(),
+            relay: RelayTuning::default(),
         })
+    }
+
+    pub fn with_relay_tuning(mut self, relay: RelayTuning) -> Self {
+        self.relay = relay;
+        self
     }
 
     /// The bound UDP address (port is 0-assigned when configured with port 0).
@@ -151,6 +161,7 @@ where
         let passwd = self.passwd.clone();
         let bandwidth = self.bandwidth;
         let self_tuning = self.tuning.clone();
+        let half_close = self.relay.half_close_duration();
 
         // Dispatch datagrams by conv to session tasks, creating sessions lazily.
         spawn(async move {
@@ -182,7 +193,7 @@ where
                                 let acc = acceptor.clone();
                                 let con = connector.clone();
                                 let pw = passwd.clone();
-                                spawn(handle_session(stream, acc, con, pw, bandwidth));
+                                spawn(handle_session(stream, acc, con, pw, bandwidth, half_close));
                             }
                         }
                     }
@@ -203,6 +214,7 @@ async fn handle_session<IO, C>(
     connector: C,
     passwd: Vec<u8>,
     bandwidth: usize,
+    half_close: Option<std::time::Duration>,
 ) where
     IO: AsyncRead + AsyncWrite + Unpin + 'static,
     C: Connector<Connection = IO> + Send + 'static,
@@ -242,7 +254,7 @@ async fn handle_session<IO, C>(
     }
     trace!("kcp password accepted");
     // Reuse the generic relay machine: reads Addr, connects, replies flag.
-    let stream = Stream::new(io, connector, bandwidth);
+    let stream = Stream::new(io, connector, bandwidth).with_half_close_timeout(half_close);
     if let Err(err) = stream.await {
         trace!("kcp relay error: {:?}", err);
     }

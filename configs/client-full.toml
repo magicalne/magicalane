@@ -56,3 +56,9 @@ congestion = "bbr"          # cubic (default) | bbr | new-reno
 # receive_window = 16777216
 # stream_receive_window = 8388608
 # max_concurrent_bi_streams = 1024  # open relays per conn; stock 100 stalls gateways
+
+[tuning.relay]
+half_close_timeout = 60     # idle seconds after first FIN/EOF before teardown (0 = off)
+keepalive_idle = 60         # seconds idle before TCP keepalive probes start (0 = off)
+keepalive_interval = 15     # seconds between unacknowledged keepalive probes
+keepalive_retries = 5       # unacknowledged probes before kernel drops dead peer

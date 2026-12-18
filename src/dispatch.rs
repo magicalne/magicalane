@@ -101,6 +101,11 @@ impl DispatchConnector {
             dns_upstreams: resolver.upstreams().to_vec(),
         }
     }
+
+    pub fn with_relay_tuning(mut self, relay: crate::config::RelayTuning) -> Self {
+        self.local = self.local.with_relay_tuning(relay);
+        self
+    }
 }
 
 impl Connector for DispatchConnector {

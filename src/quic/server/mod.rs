@@ -15,7 +15,7 @@ use tokio::{
 use crate::connector::Connector;
 use crate::{
     ALPN_QUIC,
-    config::QuicTuning,
+    config::{QuicTuning, RelayTuning},
     error::Result,
     load_private_cert, load_private_key,
     quic::{SOCKET_RECV_BUF_SIZE, SOCKET_SEND_BUF_SIZE, server::conn::Connection},
@@ -31,6 +31,7 @@ pub struct Server<C> {
     passwd: Vec<u8>,
     endpoint: quinn::Endpoint,
     bandwidth: usize,
+    relay: RelayTuning,
 }
 
 impl<C> Server<C> {
@@ -75,7 +76,17 @@ impl<C> Server<C> {
             passwd,
             endpoint,
             bandwidth,
+            relay: RelayTuning::default(),
         })
+    }
+
+    pub fn with_relay_tuning(mut self, relay: RelayTuning) -> Self {
+        self.relay = relay;
+        self
+    }
+
+    pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.endpoint.local_addr()
     }
 }
 
@@ -97,17 +108,25 @@ where
                 let mut tick = tokio::time::interval(std::time::Duration::from_secs(10));
                 loop {
                     tick.tick().await;
-                    log::info!("counters: open_connections={}", endpoint.open_connections());
+                    log::info!(
+                        "counters: open_connections={} active_relays={} half_close_teardowns={}",
+                        endpoint.open_connections(),
+                        crate::proxy::active_relays(),
+                        crate::proxy::half_close_teardowns(),
+                    );
                 }
             });
         }
         let mut accepted: u64 = 0;
+        let half_close = self.relay.half_close_duration();
         while let Some(incoming) = self.endpoint.accept().await {
             accepted += 1;
             if counters {
                 log::info!(
-                    "counters: accepted={accepted} open={}",
-                    self.endpoint.open_connections()
+                    "counters: accepted={accepted} open={} active_relays={} half_close_teardowns={}",
+                    self.endpoint.open_connections(),
+                    crate::proxy::active_relays(),
+                    crate::proxy::half_close_teardowns(),
                 );
             }
             let connector = self.connector.clone();
@@ -117,7 +136,8 @@ where
                 match incoming.await {
                     Ok(conn) => {
                         trace_accept(&conn);
-                        let mut c = Connection::new(conn, connector, passwd, bandwidth);
+                        let mut c = Connection::new(conn, connector, passwd, bandwidth)
+                            .with_half_close_timeout(half_close);
                         if let Err(err) = c.accept().await {
                             log::trace!("Quic connection error: {:?}", err);
                         }

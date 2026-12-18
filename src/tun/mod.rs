@@ -874,12 +874,15 @@ fn spawn_tcp_relay(
 ) {
     tokio::spawn(async move {
         let dst = key.1;
+        let half_close = router.direct.relay_tuning().half_close_duration();
         let (addr, decision) = route_dst(&router, dst);
         match decision.action {
             Action::Proxy => match pool.connect(decision.server.as_deref(), addr, None).await {
                 Ok(remote) => {
                     debug!("tun: relay {dst} tunneled");
-                    let proxy = Proxy::new(stream, remote, bandwidth);
+                    let proxy = Proxy::new(stream, remote, bandwidth)
+                        .with_half_close_timeout(half_close)
+                        .with_label("tun");
                     let _ = std::pin::pin!(proxy).await;
                 }
                 Err(e) => debug!("tun: relay {dst} tunnel failed: {e}"),
@@ -887,7 +890,9 @@ fn spawn_tcp_relay(
             Action::Direct => match router.direct.connect(addr).await {
                 Ok(remote) => {
                     debug!("tun: relay {dst} direct");
-                    let proxy = Proxy::new(stream, remote, bandwidth);
+                    let proxy = Proxy::new(stream, remote, bandwidth)
+                        .with_half_close_timeout(half_close)
+                        .with_label("tun");
                     let _ = std::pin::pin!(proxy).await;
                 }
                 Err(e) => debug!("tun: relay {dst} direct failed: {e}"),

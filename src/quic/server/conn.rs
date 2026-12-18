@@ -23,6 +23,7 @@ pub struct Connection<C> {
     connector: C,
     passwd: Vec<u8>,
     bandwidth: usize,
+    half_close_timeout: Option<std::time::Duration>,
 }
 
 impl<C, O> Connection<C>
@@ -37,7 +38,13 @@ where
             connector,
             passwd,
             bandwidth,
+            half_close_timeout: crate::config::RelayTuning::default().half_close_duration(),
         }
+    }
+
+    pub fn with_half_close_timeout(mut self, timeout: Option<std::time::Duration>) -> Self {
+        self.half_close_timeout = timeout;
+        self
     }
 
     /// Handle one QUIC connection: the first bi-stream authenticates the
@@ -81,7 +88,8 @@ where
                     let connector = me.connector.clone();
                     let stream = QuicStream::new(recv, send);
                     let bandwidth = me.bandwidth;
-                    let stream = Stream::new(stream, connector, bandwidth);
+                    let stream = Stream::new(stream, connector, bandwidth)
+                        .with_half_close_timeout(me.half_close_timeout);
                     spawn(async move {
                         if let Err(err) = stream.await {
                             trace!("Stream error: {:?}", err);

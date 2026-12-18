@@ -418,11 +418,28 @@ async fn handle_http(mut s: TcpStream) -> io::Result<()> {
     body.truncate(content_length);
 
     let id = identity();
-    let path_only = path.split('?').next().unwrap_or(&path).to_string();
-    let (status, ctype, out) = match path_only.as_str() {
+    let (path_only, query) = path.split_once('?').unwrap_or((&path, ""));
+    let (status, ctype, out) = match path_only {
         "/id" => ("200 OK", "text/plain", format!("{id} http\n").into_bytes()),
         "/peer" => ("200 OK", "text/plain", format!("{peer_ip}\n").into_bytes()),
         "/echo" => ("200 OK", "application/octet-stream", body),
+        // LLM-prefill stand-in: consume the whole request body, stay
+        // silent for `delay` seconds, then answer. Pins the tunnel's
+        // behaviour when nothing flows for longer than a stock idle
+        // timeout while a tunneled request is still in flight.
+        "/slow" => {
+            let delay: u64 = query
+                .split('&')
+                .find_map(|kv| kv.strip_prefix("delay="))
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            tokio::time::sleep(Duration::from_secs(delay)).await;
+            (
+                "200 OK",
+                "text/plain",
+                format!("{} bytes after {delay}s\n", body.len()).into_bytes(),
+            )
+        }
         "/hello" => (
             "200 OK",
             "text/plain",

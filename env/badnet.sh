@@ -10,6 +10,8 @@
 #   env/badnet.sh apply cn-us              # China<->US-ish: 160ms, 5/20 Mbps
 #   env/badnet.sh apply eu-us --aqm cake   # EU<->US-ish with managed queue
 #   env/badnet.sh apply mobile             # lossy mobile uplink
+#   env/badnet.sh apply cn-kr              # China<->Korea direct: 40ms, 0.5% loss, 30/100 Mbps
+#   env/badnet.sh apply cn-kr-bad          # same path in a bad hour: 60ms, 2% loss, 10/50 Mbps
 #   env/badnet.sh status|clear
 #
 # AQM modes (the bottleneck queue discipline):
@@ -36,10 +38,12 @@ rexec() {
 
 profile_params() {
     case "$1" in
-        cn-us)  echo "160 8 0.3 5mbit 20mbit" ;;   # rtt jitter loss% up down
-        eu-us)  echo "90 4 0.1 20mbit 100mbit" ;;
-        mobile) echo "60 15 2.0 2mbit 10mbit" ;;
-        *) echo "profiles: cn-us eu-us mobile" >&2; return 1 ;;
+        cn-us)    echo "160 8 0.3 5mbit 20mbit" ;;   # rtt jitter loss% up down
+        eu-us)    echo "90 4 0.1 20mbit 100mbit" ;;
+        mobile)   echo "60 15 2.0 2mbit 10mbit" ;;
+        cn-kr)    echo "40 5 0.5 30mbit 100mbit" ;;
+        cn-kr-bad) echo "60 15 2.0 10mbit 50mbit" ;;
+        *) echo "profiles: cn-us eu-us mobile cn-kr cn-kr-bad" >&2; return 1 ;;
     esac
 }
 
@@ -123,7 +127,7 @@ case "${1:-}" in
         ;;
     *)
         echo "usage: env/badnet.sh {apply PROFILE [--aqm fifo|cake]|status|clear}" >&2
-        echo "profiles: cn-us eu-us mobile" >&2
+        echo "profiles: cn-us eu-us mobile cn-kr cn-kr-bad" >&2
         exit 2
         ;;
 esac

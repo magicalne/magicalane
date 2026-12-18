@@ -214,7 +214,18 @@ congestion = "bbr"   # cubic (default) | bbr | new-reno
 send_window = 16777216
 receive_window = 16777216
 stream_receive_window = 8388608
+idle_timeout = 60   # seconds: drop a silent, unanswered connection after this long (default 60)
+keep_alive = 15     # seconds: ping an idle connection so it never hits idle_timeout (default 15; 0 = off)
 ```
+
+The liveness defaults matter for a long-lived gateway tunnel: the
+connection is shared by every tunneled TCP flow, and quinn's stock
+settings (30 s idle timeout, no keep-alive) tear it down whenever no
+packet is *received* for 30 s — even though both peers are fine and a
+tunneled request is merely waiting on a slow origin (an LLM prefill,
+a hung connect). Every flow on the connection dies with it, which an
+API client reports as `other side closed`. See
+`docs/reports/2026-11-28-quic-connection-stability.md`.
 
 ## How the pieces fit
 

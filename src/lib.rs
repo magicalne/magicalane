@@ -31,8 +31,18 @@ pub mod udp;
 /// ALPN protocol identifier used by the QUIC transport.
 pub const ALPN_QUIC: &[&[u8]] = &[b"magicalane-1"];
 
-/// Build a quinn `TransportConfig` from optional tuning. Defaults to
-/// quinn's own (cubic congestion control, default windows).
+/// Build a quinn `TransportConfig` from optional tuning.
+///
+/// Defaults: congestion control per `QuicTuning` (bbr), a 1024-stream
+/// cap, and liveness settings sized for a long-lived gateway tunnel
+/// carrying request/response traffic with long silent waits (LLM
+/// prefill, slow origins). quinn's stock 30 s idle timeout with no
+/// keep-alive tears the shared connection — and every tunneled TCP flow
+/// on it — down whenever no packet is *received* for 30 s, even though
+/// both peers are fine; see docs/reports/2026-11-28-quic-connection-stability.md.
+pub const DEFAULT_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+pub const DEFAULT_KEEP_ALIVE: std::time::Duration = std::time::Duration::from_secs(15);
+
 pub fn transport_config(tuning: Option<&config::QuicTuning>) -> Arc<quinn::TransportConfig> {
     let mut tc = quinn::TransportConfig::default();
     // Raised from quinn's stock 100: every relay is one bi-stream and a
@@ -45,6 +55,17 @@ pub fn transport_config(tuning: Option<&config::QuicTuning>) -> Arc<quinn::Trans
             .and_then(|t| t.max_concurrent_bi_streams)
             .unwrap_or(1024),
     ));
+    let secs =
+        |v: Option<u64>, d: std::time::Duration| v.map(std::time::Duration::from_secs).unwrap_or(d);
+    let idle = secs(tuning.and_then(|t| t.idle_timeout), DEFAULT_IDLE_TIMEOUT);
+    // `TryFrom<Duration>` only fails beyond VarInt's range; fall back to
+    // the default instead of panicking on a bad config value.
+    let idle: quinn::IdleTimeout = idle
+        .try_into()
+        .unwrap_or(quinn::VarInt::from(DEFAULT_IDLE_TIMEOUT.as_millis() as u32).into());
+    tc.max_idle_timeout(Some(idle));
+    let keep_alive = secs(tuning.and_then(|t| t.keep_alive), DEFAULT_KEEP_ALIVE);
+    tc.keep_alive_interval((!keep_alive.is_zero()).then_some(keep_alive));
     if let Some(t) = tuning {
         let factory: std::sync::Arc<dyn quinn::congestion::ControllerFactory + Send + Sync> =
             match t.congestion_name() {

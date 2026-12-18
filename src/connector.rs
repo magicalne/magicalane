@@ -138,6 +138,56 @@ impl LocalConnector {
     }
 }
 
+/// Bound on the server's connect to a destination, as ONE deadline
+/// covering name resolution and every address tried. The kernel's own
+/// SYN retry budget is ~2 minutes; a blackholed destination held the
+/// relay open — and the client's relay-open handshake with it — for that
+/// long, which on the production gateway meant hundreds of minute-long
+/// waits an hour. Per-address bounds multiply: a two-address name that
+/// blackholes both took 2 x 10 s = the client's whole 20 s window. Ten
+/// seconds covers any real connect.
+const REMOTE_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+fn timed_out() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "remote connect timeout")
+}
+
+/// Resolve `host` (or look it up via the system resolver) before `deadline`.
+async fn resolve_before(
+    resolver: &Option<std::sync::Arc<crate::dns::resolve::Resolver>>,
+    host: &str,
+    port: u16,
+    deadline: tokio::time::Instant,
+) -> io::Result<Vec<std::net::SocketAddr>> {
+    let fut = async {
+        match resolver {
+            Some(r) => r.resolve(host, port).await,
+            None => Ok(tokio::net::lookup_host((host, port))
+                .await?
+                .collect::<Vec<_>>()),
+        }
+    };
+    match tokio::time::timeout_at(deadline, fut).await {
+        Ok(r) => r,
+        Err(_) => Err(timed_out()),
+    }
+}
+
+/// Connect to `addr` if `deadline` has not passed yet.
+async fn connect_before(
+    addr: std::net::SocketAddr,
+    deadline: tokio::time::Instant,
+) -> io::Result<TcpStream> {
+    let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if left.is_zero() {
+        return Err(timed_out());
+    }
+    match tokio::time::timeout(left, TcpStream::connect(addr)).await {
+        Ok(r) => r,
+        Err(_) => Err(timed_out()),
+    }
+}
+
 impl Connector for LocalConnector {
     type Connection = TcpStream;
 
@@ -145,17 +195,13 @@ impl Connector for LocalConnector {
         let resolver = self.resolver.clone();
         let relay = self.relay;
         Box::pin(async move {
+            let deadline = tokio::time::Instant::now() + REMOTE_CONNECT_TIMEOUT;
             let stream = match a {
-                Addr::SocketAddr(addr) => TcpStream::connect(addr).await?,
+                Addr::SocketAddr(addr) => connect_before(addr, deadline).await?,
                 Addr::DomainName(host, port) => {
                     let host = String::from_utf8_lossy(&host).into_owned();
-                    match resolver {
-                        Some(r) => {
-                            let addrs = r.resolve(&host, port).await?;
-                            connect_first(&addrs).await?
-                        }
-                        None => TcpStream::connect((host.as_str(), port)).await?,
-                    }
+                    let addrs = resolve_before(&resolver, &host, port, deadline).await?;
+                    connect_first(&addrs, deadline).await?
                 }
             };
             if let Err(e) = apply_tcp_keepalive(&stream, &relay) {
@@ -166,13 +212,20 @@ impl Connector for LocalConnector {
     }
 }
 
-/// Try addresses in order; first success wins.
-async fn connect_first(addrs: &[std::net::SocketAddr]) -> io::Result<TcpStream> {
+/// Try addresses in order; first success wins. Shares one deadline, so
+/// several dead addresses cannot stack their timeouts.
+async fn connect_first(
+    addrs: &[std::net::SocketAddr],
+    deadline: tokio::time::Instant,
+) -> io::Result<TcpStream> {
     let mut last = io::Error::new(io::ErrorKind::AddrNotAvailable, "no addresses");
     for a in addrs {
-        match TcpStream::connect(a).await {
+        match connect_before(*a, deadline).await {
             Ok(s) => return Ok(s),
             Err(e) => last = e,
+        }
+        if deadline <= tokio::time::Instant::now() {
+            break;
         }
     }
     Err(last)

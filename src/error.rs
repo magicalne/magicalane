@@ -22,6 +22,19 @@ pub enum Error {
     WrongPassword,
     #[error("Failed to open remote addr")]
     OpenRemoteAddrError,
+    /// The relay-open handshake (open_bi + address + the server's
+    /// connect to the destination) did not complete in time.
+    #[error("relay open timed out")]
+    RelayOpenTimeout,
+    /// The relay-open timed out *and* the connection received no packet
+    /// while it was pending: the path is blacked out even though quinn's
+    /// idle timeout has not fired yet. Connection-level.
+    #[error("connection stalled: no packets received during relay open")]
+    ConnectionStalled,
+    /// Establishing a fresh connection (handshake + password auth) did
+    /// not complete within the handshake bound.
+    #[error("connect timed out")]
+    ConnectTimeout,
     #[error("Connection closed")]
     ConnectionClose,
     /// Buffer is empty.

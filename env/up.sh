@@ -157,6 +157,17 @@ ensure_run magicalane-server2 \
 #   touch /tmp/mgl-server2-down + pkill -x magicalane   (down)
 #   rm /tmp/mgl-server2-down                             (auto-revive)
 
+# Per-transport workstation (ws) configs. Sources are per transport
+# (client-<transport>-ws-<variant>.toml) but the in-container names are
+# transport-agnostic (client-ws-<variant>.toml): tests and helpers.sh
+# reference those. Mount only the variants that exist for this transport
+# (tcp has no ws-loop variant; a missing file used to abort the whole
+# client start).
+WS_MOUNTS=()
+for ws in ws ws-fakeip ws-geoip ws-dnslayer ws-auth ws-fakefilter ws-provider ws-tun ws-loop ws-multi; do
+    f="$ENV_DIR/configs/client-$TRANSPORT-$ws.toml"
+    [ -f "$f" ] && WS_MOUNTS+=("-v" "$f:/etc/magicalane/client-$ws.toml:ro")
+done
 ensure_run magicalane-client \
     $CE run -d --name magicalane-client --label "$LABEL" \
     --network "$NET" \
@@ -164,22 +175,16 @@ ensure_run magicalane-client \
     --device /dev/net/tun \
     -e RUST_LOG=info,lib::kcp=debug \
     -v "$CLIENT_CFG_PATH:/etc/magicalane/client.toml:ro" \
-    -v "$ENV_DIR/configs/client-$TRANSPORT-ws.toml:/etc/magicalane/client-ws.toml:ro" \
     -v "$ENV_DIR/configs/client-ws-tcptransport.toml:/etc/magicalane/client-ws-tcptransport.toml:ro" \
-    -v "$ENV_DIR/configs/client-$TRANSPORT-ws-fakeip.toml:/etc/magicalane/client-ws-fakeip.toml:ro" \
-    -v "$ENV_DIR/configs/client-$TRANSPORT-ws-geoip.toml:/etc/magicalane/client-ws-geoip.toml:ro" \
-    -v "$ENV_DIR/configs/client-$TRANSPORT-ws-dnslayer.toml:/etc/magicalane/client-ws-dnslayer.toml:ro" \
-    -v "$ENV_DIR/configs/client-$TRANSPORT-ws-auth.toml:/etc/magicalane/client-ws-auth.toml:ro" \
-    -v "$ENV_DIR/configs/client-$TRANSPORT-ws-fakefilter.toml:/etc/magicalane/client-ws-fakefilter.toml:ro" \
-    -v "$ENV_DIR/configs/client-$TRANSPORT-ws-provider.toml:/etc/magicalane/client-ws-provider.toml:ro" \
-    -v "$ENV_DIR/configs/client-$TRANSPORT-ws-tun.toml:/etc/magicalane/client-ws-tun.toml:ro" \
-    -v "$ENV_DIR/configs/client-$TRANSPORT-ws-loop.toml:/etc/magicalane/client-$TRANSPORT-ws-loop.toml:ro" \
-    -v "$ENV_DIR/configs/client-$TRANSPORT-ws-multi.toml:/etc/magicalane/client-ws-multi.toml:ro" \
+    "${WS_MOUNTS[@]}" \
     -v "$ENV_DIR/certs:/etc/magicalane/certs:ro" \
     "$IMAGE" magicalane --config /etc/magicalane/client.toml
 
 say "waiting for readiness"
-wait_exec magicalane-server sh -c "ss -lun | grep -q ':4433'"
+case "$TRANSPORT" in
+    tcp) wait_exec magicalane-server sh -c "ss -ltn | grep -q ':4535'" ;;  # TLS TCP listener
+    *)   wait_exec magicalane-server sh -c "ss -lun | grep -q ':4433'" ;;  # QUIC/KCP UDP listener
+esac
 wait_exec magicalane-client sh -c "ss -ltn | grep -q ':1080'"
 
 # pin the test service name on the client container as well (its resolver

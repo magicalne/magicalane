@@ -18,7 +18,7 @@ use crate::{
     config::{QuicTuning, RelayTuning},
     error::Result,
     load_private_cert, load_private_key,
-    quic::{SOCKET_RECV_BUF_SIZE, SOCKET_SEND_BUF_SIZE, server::conn::Connection},
+    quic::server::conn::Connection,
     transport_config,
 };
 
@@ -62,8 +62,7 @@ impl<C> Server<C> {
         info!("Server bind: {:?}", &addr);
         socket.bind(&addr.into())?;
         socket.set_nonblocking(true)?;
-        socket.set_recv_buffer_size(SOCKET_RECV_BUF_SIZE)?;
-        socket.set_send_buffer_size(SOCKET_SEND_BUF_SIZE)?;
+        super::set_socket_buffers(&socket)?;
         let endpoint = quinn::Endpoint::new(
             quinn::EndpointConfig::default(),
             Some(server_config),
@@ -136,14 +135,17 @@ where
                 match incoming.await {
                     Ok(conn) => {
                         trace_accept(&conn);
+                        super::spawn_close_watcher(conn.clone(), "server");
                         let mut c = Connection::new(conn, connector, passwd, bandwidth)
                             .with_half_close_timeout(half_close);
                         if let Err(err) = c.accept().await {
-                            log::trace!("Quic connection error: {:?}", err);
+                            // Accept only ends when the connection does; the
+                            // close watcher logs the transport-level reason.
+                            log::debug!("Quic connection error: {:?}", err);
                         }
                     }
                     Err(err) => {
-                        log::trace!("Connection error: {:?}", err);
+                        log::info!("Connection error: {:?}", err);
                     }
                 }
             });

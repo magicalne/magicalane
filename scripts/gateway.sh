@@ -61,7 +61,7 @@ build_binary() {
 }
 
 push_binary_and_unit() {  # $1 = instance
-  ic exec "$1" -- sh -c 'systemctl stop magicalane magicalane-server 2>/dev/null; exit 0'; sleep 1   # text-file-busy guard
+  ic exec "$1" -- sh -c 'systemctl stop magicalane magicalane-us magicalane-server 2>/dev/null; exit 0'; sleep 1   # text-file-busy guard (incl. chained us instance)
   ic file push --mode 0755 "$REPO/target/release/magicalane" "$1/usr/local/bin/magicalane"
   ic file push "$REPO/configs/magicalane-gateway.service" "$1/etc/systemd/system/magicalane.service"
   ic exec "$1" -- systemctl daemon-reload

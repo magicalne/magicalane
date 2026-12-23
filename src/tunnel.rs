@@ -244,9 +244,88 @@ impl std::fmt::Debug for ProxyPool {
 impl Connector for ProxyPool {
     type Connection = TunnelStream;
 
-    /// Default-target connect (socks5 / DNS magic / provider fetches).
+    /// Default-target connect (DNS magic / provider fetches / unrouted callers).
     fn connect(&mut self, a: Addr) -> BoxFuture<'static, io::Result<Self::Connection>> {
         ProxyPool::connect(self, None, a, None)
+    }
+}
+
+/// Inbound connector that evaluates `routing.rule` (via `TproxyRouter`)
+/// for every connection before dialing either `DirectConnector` or the
+/// chosen `ProxyPool` server/group.
+///
+/// Used by the mixed-port SOCKS5 + HTTP proxy inbound
+/// (`socks5::server::Server`) so explicit SOCKS5 TCP `CONNECT` and HTTP
+/// proxy (`CONNECT` / absolute-form) clients follow the same routing
+/// rules as `tproxy` and `tun` mode (`direct`, default/group selection,
+/// named server targets, fake-IP unwrapping, and SIGHUP rule reloads).
+/// Note: SOCKS5 `UDP ASSOCIATE` is currently unimplemented in
+/// `socks5::conn`, so inbound routing applies to TCP `CONNECT` and HTTP
+/// proxy requests.
+#[derive(Clone)]
+pub struct RoutedConnector {
+    pool: ProxyPool,
+    router: crate::tproxy::TproxyRouter,
+    label: &'static str,
+}
+
+impl RoutedConnector {
+    pub fn new(pool: ProxyPool, router: crate::tproxy::TproxyRouter) -> Self {
+        Self {
+            pool,
+            router,
+            label: "socks/http",
+        }
+    }
+
+    pub fn with_label(mut self, label: &'static str) -> Self {
+        self.label = label;
+        self
+    }
+}
+
+fn format_dst_key(addr: &Addr) -> String {
+    match addr {
+        Addr::SocketAddr(sa) => sa.to_string(),
+        Addr::DomainName(raw, port) => format!("{}:{port}", String::from_utf8_lossy(raw)),
+    }
+}
+
+impl Connector for RoutedConnector {
+    type Connection = crate::tproxy::Remote<TunnelStream>;
+
+    fn connect(&mut self, a: Addr) -> BoxFuture<'static, io::Result<Self::Connection>> {
+        let pool = self.pool.clone();
+        let router = self.router.clone();
+        let label = self.label;
+        Box::pin(async move {
+            let (addr, decision) = router.route_addr_labeled(a, label);
+            let dst_key = format_dst_key(&addr);
+            match decision.action {
+                crate::routing::Action::Direct => {
+                    log::info!("{label} relay {dst_key}: direct");
+                    let mut direct = router.direct.clone();
+                    let out = direct.connect(addr).await?;
+                    Ok(crate::tproxy::Remote::Direct(out))
+                }
+                crate::routing::Action::Proxy => {
+                    let target = decision.server.as_deref();
+                    let entry = pool.resolve_sticky(target, &dst_key)?;
+                    let target_name = target.unwrap_or_else(|| pool.default_name());
+                    if target_name == entry.name.as_ref() {
+                        log::info!("{label} relay {dst_key}: tunnel ({})", entry.name);
+                    } else {
+                        log::info!(
+                            "{label} relay {dst_key}: tunnel ({target_name} -> {})",
+                            entry.name
+                        );
+                    }
+                    let mut c = entry.connector.clone();
+                    let tunnel = c.connect(addr).await?;
+                    Ok(crate::tproxy::Remote::Tunnel(tunnel))
+                }
+            }
+        })
     }
 }
 

@@ -5,7 +5,10 @@
 //! forwarded verbatim upstream and the rest of the exchange streams
 //! through untouched.
 
-use std::io;
+use std::{
+    io,
+    net::{IpAddr, SocketAddr},
+};
 
 use bytes::BytesMut;
 use log::{debug, warn};
@@ -117,7 +120,7 @@ where
 
     if method == "CONNECT" {
         let addr = match parse_host_port(target, 443) {
-            Some((host, port)) => Addr::DomainName(host.into_bytes(), port),
+            Some((host, port)) => host_to_addr(host, port),
             None => {
                 write_simple(&mut stream, 400, "Bad Request").await?;
                 return Ok(());
@@ -167,8 +170,8 @@ where
                 .find(|l| l.to_ascii_lowercase().starts_with("host:"))
                 .and_then(|l| l.split_once(':'))
                 .map(|(_, v)| v.trim().to_string());
-            match host_header {
-                Some(h) => (h, 80),
+            match host_header.as_deref().and_then(|h| parse_host_port(h, 80)) {
+                Some((h, p)) => (h, p),
                 None => {
                     write_simple(&mut stream, 400, "Bad Request").await?;
                     return Ok(());
@@ -176,7 +179,7 @@ where
             }
         }
     };
-    let addr = Addr::DomainName(host.into_bytes(), port);
+    let addr = host_to_addr(host, port);
     debug!("httpin: {method} -> {addr:?}");
     let mut remote = match connector.connect(addr).await {
         Ok(r) => r,
@@ -209,6 +212,17 @@ where
         .with_label("httpin");
     let _ = std::pin::pin!(proxy).await;
     Ok(())
+}
+
+/// Convert a parsed `(host, port)` into `Addr::SocketAddr` when `host`
+/// is an IP literal so IP/CIDR/GeoIP rules match cleanly and upstreams
+/// skip unnecessary DNS resolution; otherwise `Addr::DomainName`.
+fn host_to_addr(host: String, port: u16) -> Addr {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        Addr::SocketAddr(SocketAddr::new(ip, port))
+    } else {
+        Addr::DomainName(host.into_bytes(), port)
+    }
 }
 
 /// `host:port` / `host` (v6 `[..]:port`) -> (host, port); None on junk.
@@ -271,5 +285,21 @@ mod tests {
         );
         assert_eq!(parse_host_port("", 80), None);
         assert_eq!(parse_host_port("host:notaport", 80), None);
+    }
+
+    #[test]
+    fn host_to_addr_distinguishes_ip_literals_from_domains() {
+        assert!(matches!(
+            host_to_addr("192.168.1.5".into(), 443),
+            Addr::SocketAddr(sa) if sa.to_string() == "192.168.1.5:443"
+        ));
+        assert!(matches!(
+            host_to_addr("2001:db8::1".into(), 8443),
+            Addr::SocketAddr(sa) if sa.to_string() == "[2001:db8::1]:8443"
+        ));
+        assert!(matches!(
+            host_to_addr("polymarket.com".into(), 443),
+            Addr::DomainName(ref d, 443) if d == b"polymarket.com"
+        ));
     }
 }

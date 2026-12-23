@@ -1,7 +1,7 @@
 //! Routing engine: first-match rule evaluation at connection time.
 //!
-//! Every intercepted connection (TCP via tproxy, UDP via the relay)
-//! asks the engine where to go:
+//! Every inbound connection (SOCKS5/HTTP, TCP via tproxy/tun, UDP via
+//! the relay) asks the engine where to go:
 //!
 //!   `Proxy`  → through the tunnel pool (server-side resolution);
 //!              a named rule target (`action = "work"`) pins the

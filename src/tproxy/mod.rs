@@ -38,17 +38,54 @@ pub struct TproxyRouter {
 }
 
 impl TproxyRouter {
-    /// Resolve an intercepted destination to (final Addr, decision).
-    /// Fake tokens map back to their domain before rule evaluation.
-    pub fn route(&self, dst: SocketAddr) -> (Addr, Decision) {
+    fn route_ip_labeled(&self, dst: SocketAddr, label: &str) -> (Addr, Decision) {
         if let Some(domain) = self.fake_map.lookup(dst.ip()) {
-            info!("tproxy: fake {} -> {domain}", dst.ip());
+            info!("{label}: fake {} -> {domain}", dst.ip());
             let decision = self.routing.decide(Target::Domain(&domain));
             let addr = Addr::DomainName(domain.into_bytes(), dst.port());
             (addr, decision)
         } else {
             let decision = self.routing.decide(Target::Ip(dst.ip()));
             (Addr::SocketAddr(dst), decision)
+        }
+    }
+
+    /// Resolve an intercepted destination to (final Addr, decision).
+    /// Fake tokens map back to their domain before rule evaluation.
+    pub fn route(&self, dst: SocketAddr) -> (Addr, Decision) {
+        self.route_ip_labeled(dst, "tproxy")
+    }
+
+    /// Resolve an inbound `Addr` (SOCKS5 or HTTP proxy) to
+    /// `(final Addr, decision)`.
+    ///
+    /// - `Addr::SocketAddr(dst)` unwraps fake-IP tokens when present,
+    ///   otherwise matches IP/CIDR/GeoIP rules.
+    /// - `Addr::DomainName(raw, port)` checks whether `raw` is an IP
+    ///   literal (e.g. HTTP `CONNECT 192.168.1.1:443` or SOCKS5 ATYP=3
+    ///   carrying an IP string) and routes it via the IP path so
+    ///   IP/CIDR/GeoIP and fake-IP rules apply; otherwise matches
+    ///   domain rules (trimming any trailing FQDN dot for evaluation).
+    pub fn route_addr(&self, addr: Addr) -> (Addr, Decision) {
+        self.route_addr_labeled(addr, "socks/http")
+    }
+
+    pub(crate) fn route_addr_labeled(&self, addr: Addr, label: &str) -> (Addr, Decision) {
+        match addr {
+            Addr::SocketAddr(dst) => self.route_ip_labeled(dst, label),
+            Addr::DomainName(raw, port) => {
+                let host = String::from_utf8_lossy(&raw);
+                let trimmed = host.trim_end_matches('.');
+                let unbracketed = trimmed
+                    .strip_prefix('[')
+                    .and_then(|s| s.strip_suffix(']'))
+                    .unwrap_or(trimmed);
+                if let Ok(ip) = unbracketed.parse::<IpAddr>() {
+                    return self.route_ip_labeled(SocketAddr::new(ip, port), label);
+                }
+                let decision = self.routing.decide(Target::Domain(trimmed));
+                (Addr::DomainName(raw, port), decision)
+            }
         }
     }
 }
@@ -445,5 +482,86 @@ mod tests {
         let out = direct.connect(Addr::SocketAddr(addr)).await.unwrap();
         let _srv = accept_bg.await.unwrap();
         assert_eq!(read_tcp_keepalive(&out).unwrap(), (true, 20, 5, 4));
+    }
+
+    #[test]
+    fn route_addr_handles_domains_ips_ip_literals_and_fakeip() {
+        use crate::config::{RoutingRule, RoutingSpec};
+
+        let spec = RoutingSpec {
+            default: Some("auto".into()),
+            rule: vec![
+                RoutingRule {
+                    domain_suffix: Some(vec!["polymarket.com".into()]),
+                    action: Some("hk".into()),
+                    ..Default::default()
+                },
+                RoutingRule {
+                    ip_cidr: Some(vec!["192.168.0.0/16".into(), "fc00::/7".into()]),
+                    action: Some("direct".into()),
+                    ..Default::default()
+                },
+                RoutingRule {
+                    ip_cidr: Some(vec!["203.0.113.0/24".into()]),
+                    action: Some("hk".into()),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let fake_map = Arc::new(FakeIpMap::new());
+        let fake_ip = fake_map.assign_v4("api.polymarket.com");
+        let router = TproxyRouter {
+            fake_map,
+            routing: Arc::new(RoutingEngine::from_config(&spec).unwrap()),
+            direct: DirectConnector::new(None),
+        };
+
+        // Domain suffix -> named target ("hk"), including trailing FQDN dot.
+        let (addr, dec) =
+            router.route_addr(Addr::DomainName(b"clob.polymarket.com.".to_vec(), 443));
+        assert_eq!(dec.action, Action::Proxy);
+        assert_eq!(dec.server.as_deref(), Some("hk"));
+        assert!(matches!(addr, Addr::DomainName(_, 443)));
+
+        // Unmatched domain -> default group ("auto").
+        let (_, dec) = router.route_addr(Addr::DomainName(b"example.org".to_vec(), 443));
+        assert_eq!(dec.action, Action::Proxy);
+        assert_eq!(dec.server.as_deref(), Some("auto"));
+
+        // IPv4 SocketAddr -> direct via ip_cidr.
+        let (_, dec) = router.route_addr(Addr::SocketAddr("192.168.2.10:80".parse().unwrap()));
+        assert_eq!(dec, Decision::direct());
+
+        // IPv4 literal carried inside DomainName (e.g. HTTP CONNECT / SOCKS5 ATYP=3) -> IP rule.
+        let (addr, dec) = router.route_addr(Addr::DomainName(b"203.0.113.42".to_vec(), 443));
+        assert_eq!(dec.action, Action::Proxy);
+        assert_eq!(dec.server.as_deref(), Some("hk"));
+        assert!(matches!(addr, Addr::SocketAddr(sa) if sa.to_string() == "203.0.113.42:443"));
+
+        // Bracketed IPv6 literal inside DomainName -> IPv6 ip_cidr direct.
+        let (addr, dec) = router.route_addr(Addr::DomainName(b"[fd12::1]".to_vec(), 8080));
+        assert_eq!(dec, Decision::direct());
+        assert!(matches!(addr, Addr::SocketAddr(sa) if sa.port() == 8080));
+
+        // Fake-IP SocketAddr -> unwrapped to domain and matched against domain rule.
+        let (addr, dec) =
+            router.route_addr(Addr::SocketAddr(SocketAddr::new(IpAddr::V4(fake_ip), 443)));
+        assert_eq!(dec.action, Action::Proxy);
+        assert_eq!(dec.server.as_deref(), Some("hk"));
+        match addr {
+            Addr::DomainName(raw, 443) => assert_eq!(raw, b"api.polymarket.com"),
+            other => panic!("expected unwrapped domain, got {other:?}"),
+        }
+
+        // Fake-IP literal inside DomainName -> also unwrapped and matched.
+        let (addr, dec) =
+            router.route_addr(Addr::DomainName(fake_ip.to_string().into_bytes(), 8443));
+        assert_eq!(dec.action, Action::Proxy);
+        assert_eq!(dec.server.as_deref(), Some("hk"));
+        match addr {
+            Addr::DomainName(raw, 8443) => assert_eq!(raw, b"api.polymarket.com"),
+            other => panic!("expected unwrapped domain, got {other:?}"),
+        }
     }
 }

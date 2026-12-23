@@ -463,7 +463,7 @@ async fn run_client(
             bind.as_deref(),
             allow_lan,
             socks5_users.clone().unwrap_or_default(),
-            pool.clone(),
+            lib::tunnel::RoutedConnector::new(pool.clone(), router.clone()),
             bandwidth,
         )
         .await?
@@ -564,7 +564,7 @@ async fn run_client(
         bind.as_deref(),
         allow_lan,
         socks5_users.unwrap_or_default(),
-        pool.clone(),
+        lib::tunnel::RoutedConnector::new(pool.clone(), router.clone()),
         bandwidth,
     )
     .await?

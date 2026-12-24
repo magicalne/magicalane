@@ -7,6 +7,7 @@ use std::{
 use error::Result;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 
+pub mod bundle;
 pub mod config;
 pub mod connector;
 pub mod dispatch;
@@ -151,9 +152,69 @@ pub fn load_private_cert(cert_path: &Path) -> Result<Vec<CertificateDer<'static>
         .extension()
         .is_some_and(|x| x == "der" || x == "crt")
     {
-        vec![CertificateDer::from(cert_chain)]
+        // Note: `.crt` files may be PEM-encoded in practice; detect header.
+        if cert_chain.starts_with(b"-----BEGIN") {
+            rustls_pemfile::certs(&mut &cert_chain[..]).collect::<std::io::Result<Vec<_>>>()?
+        } else {
+            vec![CertificateDer::from(cert_chain)]
+        }
     } else {
         rustls_pemfile::certs(&mut &cert_chain[..]).collect::<std::io::Result<Vec<_>>>()?
     };
     Ok(chain)
+}
+
+/// Parse one or more PEM-encoded X.509 certificates from an in-memory string.
+pub fn load_certs_from_pem(pem: &str) -> Result<Vec<CertificateDer<'static>>> {
+    let mut cursor = pem.as_bytes();
+    let certs = rustls_pemfile::certs(&mut cursor).collect::<std::io::Result<Vec<_>>>()?;
+    Ok(certs)
+}
+
+/// Build a rustls `RootCertStore` from optional inline PEM and/or file path.
+/// If neither is supplied, falls back to the bundled Mozilla root store
+/// (`webpki-roots`) so servers with public CA certs (e.g. Let's Encrypt)
+/// work out of the box without shipping a `ca_path`.
+pub fn build_root_store(
+    ca_path: Option<&Path>,
+    ca_pem: Option<&str>,
+) -> Result<rustls::RootCertStore> {
+    let mut roots = rustls::RootCertStore::empty();
+    let mut loaded_custom = false;
+    if let Some(pem) = ca_pem {
+        if !pem.trim().is_empty() {
+            for cert in load_certs_from_pem(pem)? {
+                roots.add(cert)?;
+                loaded_custom = true;
+            }
+        }
+    }
+    if let Some(path) = ca_path {
+        for cert in load_private_cert(path)? {
+            roots.add(cert)?;
+            loaded_custom = true;
+        }
+    }
+    if !loaded_custom {
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    }
+    Ok(roots)
+}
+
+#[cfg(test)]
+mod cert_tests {
+    use super::*;
+
+    #[test]
+    fn build_root_store_accepts_inline_pem_and_default_roots() {
+        let default_store = build_root_store(None, None).unwrap();
+        assert!(!default_store.is_empty(), "webpki roots should be loaded");
+
+        let cert = rcgen::generate_simple_self_signed(vec!["android-test.local".into()]).unwrap();
+        let pem = cert.cert.pem();
+        let parsed = load_certs_from_pem(&pem).unwrap();
+        assert_eq!(parsed.len(), 1);
+        let custom_store = build_root_store(None, Some(&pem)).unwrap();
+        assert_eq!(custom_store.len(), 1);
+    }
 }

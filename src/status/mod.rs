@@ -836,6 +836,7 @@ mod tests {
             port: 4433,
             password: None,
             ca_path: None,
+            ca_pem: None,
             tls: None,
         };
         let mut cfg = cfg;

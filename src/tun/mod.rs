@@ -1,32 +1,39 @@
 //! TUN mode: full transparent interception without iptables.
 //!
-//! A TUN device (mgl0) plus a default route with the server exception —
-//! all IP packets then arrive here and are terminated by an embedded
-//! TCP/IP stack (smoltcp):
+//! A TUN device (`mgl0` on Linux, `utunN` on macOS, or an Android
+//! `VpnService` fd passed directly to `serve_fd`) receives raw IP packets
+//! terminated by an embedded TCP/IP stack (`smoltcp`):
 //!
-//! - TCP: each SYN creates a listening socket on the ORIGINAL
-//!   destination; the handshake completes in the stack and the
-//!   established stream is relayed through the routing engine (fake-IP
-//!   domains -> rules -> tunnel or direct) exactly like tproxy mode.
-//! - UDP dst:53 (any destination IP): answered locally by the fake-IP
-//!   engine — no DNS query ever leaves the host.
-//! - other UDP: per-flow sockets relayed through the routing engine
-//!   (same tunnel wire format as the tproxy UDP relay).
+//! - TCP: each SYN creates a listening socket on the original destination;
+//!   the handshake completes in the stack and the established stream is
+//!   relayed through Tailscale `tsnet` (for tailnet destinations),
+//!   DNS-over-TCP (port 53), or the routing engine (`fake-IP` domains ->
+//!   rules -> tunnel or direct).
+//! - UDP dst:53 (any destination IP): routed first to Tailscale MagicDNS
+//!   when active and matching `100.100.100.100` / `*.ts.net` / peer host,
+//!   otherwise answered according to `dns_mode` (`fakeip` with `fakeip_filter`
+//!   and `aaaa`, or `tunnel`).
+//! - other UDP: per-flow sockets relayed through Tailscale `tsnet`, the
+//!   tunnel pool, or a local direct UDP socket.
 //!
-//! Clean-exit: routes are removed on shutdown; the device itself is
-//! destroyed when the process exits (fd lifetime).
+//! Clean-exit: routes are removed on desktop shutdown; `serve_fd` exits
+//! cleanly when its `shutdown` watch fires (without calling `process::exit`).
 
 pub mod routes;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet, VecDeque},
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    os::unix::io::{AsRawFd, FromRawFd, RawFd},
-    sync::Arc,
+    os::unix::io::RawFd,
+    sync::{Arc, RwLock},
     task::{Context, Poll as TaskPoll, Waker},
+    time::{Duration, Instant},
 };
 
+use bytes::BufMut;
 use log::{debug, info, warn};
 use smoltcp::{
     iface::{Config as IfaceConfig, Interface, SocketHandle, SocketSet},
@@ -38,23 +45,130 @@ use smoltcp::{
     wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint},
 };
 use tokio::{
-    io::{AsyncRead, AsyncWrite, ReadBuf},
-    sync::Notify,
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
+    net::{TcpStream, UdpSocket as TokioUdpSocket},
+    sync::{Notify, mpsc, watch},
 };
+use tokio_util::sync::PollSender;
 
 use crate::{
     connector::Connector,
     dns,
     proxy::Proxy,
-    routing::{Action, Target},
+    routing::{Action, IpRanges, Target},
     tproxy::TproxyRouter,
 };
 
 pub const TUN_NAME: &str = "mgl0";
 pub const TUN_ADDR: &str = "198.18.255.254";
 pub const TUN_ADDR6: &str = "fc00:ffff:ffff:fffe::1";
+pub const TAILSCALE_DNS_IP: Ipv4Addr = Ipv4Addr::new(100, 100, 100, 100);
 
 type FlowKey = (SocketAddr, SocketAddr); // (app src, original dst)
+
+// --------------------------------------------------------- runtime options
+
+/// Global routing mode override controlled by mobile UI quick chips.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RoutingModeOverride {
+    #[default]
+    Rules,
+    Global,
+    Direct,
+}
+
+/// Live Tailscale `tsnet` bridge configuration shared with `serve_fd`.
+/// Updated hot without restarting the Android `VpnService`.
+#[derive(Debug, Default)]
+pub struct TailscaleBridgeState {
+    pub socks_port: u16,
+    pub udp_port: u16,
+    pub dns_port: u16,
+    pub extra_subnets: IpRanges,
+    pub magic_dns_suffix: Option<String>,
+    pub peer_hosts: HashSet<String>,
+    /// When built-in `tsnet` is disabled, route `100.64.0.0/10`,
+    /// `fd7a:115c:a1e0::/48`, and `*.ts.net` through the proxy pool.
+    pub route_via_proxy_fallback: bool,
+}
+
+impl TailscaleBridgeState {
+    pub fn is_bridge_active(&self) -> bool {
+        self.socks_port != 0
+    }
+
+    pub fn is_tailnet_ip(&self, ip: IpAddr) -> bool {
+        match ip {
+            IpAddr::V4(v4) => {
+                let o = v4.octets();
+                if o[0] == 100 && (64..=127).contains(&o[1]) {
+                    return true;
+                }
+            }
+            IpAddr::V6(v6) => {
+                let s = v6.segments();
+                // fd7a:115c:a1e0::/48
+                if s[0] == 0xfd7a && s[1] == 0x115c && s[2] == 0xa1e0 {
+                    return true;
+                }
+            }
+        }
+        self.extra_subnets.contains(ip)
+    }
+
+    pub fn is_tailnet_domain(&self, domain: &str) -> bool {
+        let d = domain.trim_end_matches('.').to_ascii_lowercase();
+        if d.is_empty() {
+            return false;
+        }
+        if d == "ts.net" || d.ends_with(".ts.net") {
+            return true;
+        }
+        if let Some(suf) = &self.magic_dns_suffix {
+            let s = suf
+                .trim_end_matches('.')
+                .trim_start_matches('.')
+                .to_ascii_lowercase();
+            if !s.is_empty() && (d == s || d.ends_with(&format!(".{s}"))) {
+                return true;
+            }
+        }
+        self.peer_hosts.contains(&d)
+    }
+}
+
+/// Options controlling `serve_fd`.
+pub struct TunServeOptions {
+    pub tun_v4: Ipv4Addr,
+    pub tun_v6: Ipv6Addr,
+    pub mtu: usize,
+    pub dns_mode: String,
+    pub aaaa: dns::AaaaMode,
+    pub v6_intercept: bool,
+    pub fakeip_filter: Arc<RwLock<Vec<String>>>,
+    pub drop_dot_853: bool,
+    pub tailscale: Arc<RwLock<TailscaleBridgeState>>,
+    pub routing_override: Arc<RwLock<RoutingModeOverride>>,
+    pub shutdown: Option<watch::Receiver<bool>>,
+}
+
+impl Default for TunServeOptions {
+    fn default() -> Self {
+        Self {
+            tun_v4: TUN_ADDR.parse().unwrap(),
+            tun_v6: TUN_ADDR6.parse().unwrap(),
+            mtu: 65535,
+            dns_mode: "fakeip".into(),
+            aaaa: dns::AaaaMode::Auto,
+            v6_intercept: true,
+            fakeip_filter: Arc::new(RwLock::new(Vec::new())),
+            drop_dot_853: false,
+            tailscale: Arc::new(RwLock::new(TailscaleBridgeState::default())),
+            routing_override: Arc::new(RwLock::new(RoutingModeOverride::Rules)),
+            shutdown: None,
+        }
+    }
+}
 
 // ---------------------------------------------------------------- device
 
@@ -72,13 +186,11 @@ fn open_tun(name: &str) -> io::Result<(std::mem::ManuallyDrop<std::fs::File>, St
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
-    // ifreq as raw bytes (field layout varies across libc versions).
     const IFNAMSIZ: usize = 16;
     let mut ifr = [0u8; IFNAMSIZ + 2 + std::mem::size_of::<libc::c_short>()];
     for (i, b) in name.bytes().take(IFNAMSIZ - 1).enumerate() {
         ifr[i] = b;
     }
-    // flags: i16 at offset IFNAMSIZ (aligned)
     let flags: i16 = IFF_TUN | IFF_NO_PI;
     ifr[IFNAMSIZ..IFNAMSIZ + 2].copy_from_slice(&flags.to_ne_bytes());
     let rc = unsafe { libc::ioctl(fd, TUNSETIFF, ifr.as_mut_ptr()) };
@@ -93,31 +205,20 @@ fn open_tun(name: &str) -> io::Result<(std::mem::ManuallyDrop<std::fs::File>, St
     ))
 }
 
-/// Open a macOS utun device. Unlike Linux TUN, the interface name is
-/// kernel-assigned (`utunN`) — the requested name is only a naming
-/// hint for logs. Every packet read/written carries a 4-byte address
-/// family header (AF_INET / AF_INET6, network byte order) that must
-/// be stripped on RX and prepended on TX.
 #[cfg(target_os = "macos")]
 fn open_tun(_name: &str) -> io::Result<(std::mem::ManuallyDrop<std::fs::File>, String)> {
-    // socket(PF_SYSTEM, SOCK_DGRAM, SYSPROTO_CONTROL). Plain type:
-    // Darwin has NO SOCK_NONBLOCK socket() flag (XNU socket.h does not
-    // define one — passing 0x4000 yields EPROTOTYPE). Non-blocking is
-    // set via fcntl AFTER connect (see below), matching wireguard-go.
     let fd = unsafe { libc::socket(libc::PF_SYSTEM, libc::SOCK_DGRAM, libc::SYSPROTO_CONTROL) };
     if fd < 0 {
         let e = io::Error::last_os_error();
         log::warn!("utun: socket(PF_SYSTEM) failed: {e}");
         return Err(e);
     }
-    log::debug!("utun: socket() ok (fd={fd})");
-    // CTLIOCGINFO: resolve the kernel control id by name.
     #[repr(C)]
     struct CtlInfo {
         ctl_id: u32,
         ctl_name: [u8; 96],
     }
-    const CTLIOCGINFO: libc::c_ulong = 0xC0644E03; // _IOWR('N', 3, struct ctl_info)
+    const CTLIOCGINFO: libc::c_ulong = 0xC0644E03;
     let mut info = CtlInfo {
         ctl_id: 0,
         ctl_name: [0u8; 96],
@@ -133,11 +234,9 @@ fn open_tun(_name: &str) -> io::Result<(std::mem::ManuallyDrop<std::fs::File>, S
     };
     if rc != 0 {
         let e = io::Error::last_os_error();
-        log::warn!("utun: CTLIOCGINFO failed: {e}");
         unsafe { libc::close(fd) };
         return Err(e);
     }
-    // sockaddr_ctl connect: sc_unit = 0 lets the kernel pick a free unit.
     #[repr(C)]
     struct SockaddrCtl {
         sc_len: u8,
@@ -164,15 +263,11 @@ fn open_tun(_name: &str) -> io::Result<(std::mem::ManuallyDrop<std::fs::File>, S
     };
     if rc != 0 {
         let e = io::Error::last_os_error();
-        log::warn!("utun: connect failed: {e}");
         unsafe { libc::close(fd) };
         return Err(e);
     }
-    // Interface name via getsockopt(UTUN_OPT_IFNAME): getsockname on
-    // kernel-control sockets is EOPNOTSUPP on modern macOS (verified on
-    // an M-series runner). Same discovery wireguard-go uses.
-    const SYSPROTO_CONTROL: libc::c_int = 2; //sockopt level
-    const UTUN_OPT_IFNAME: libc::c_int = 2; // option: interface name
+    const SYSPROTO_CONTROL: libc::c_int = 2;
+    const UTUN_OPT_IFNAME: libc::c_int = 2;
     let mut namebuf = [0u8; libc::IFNAMSIZ];
     let mut optlen = namebuf.len() as libc::socklen_t;
     let rc = unsafe {
@@ -186,7 +281,6 @@ fn open_tun(_name: &str) -> io::Result<(std::mem::ManuallyDrop<std::fs::File>, S
     };
     if rc != 0 {
         let e = io::Error::last_os_error();
-        log::warn!("utun: UTUN_OPT_IFNAME failed: {e}");
         unsafe { libc::close(fd) };
         return Err(e);
     }
@@ -197,14 +291,10 @@ fn open_tun(_name: &str) -> io::Result<(std::mem::ManuallyDrop<std::fs::File>, S
     let dev = std::str::from_utf8(&namebuf[..nul])
         .map_err(|_| io::Error::other("utun: non-utf8 interface name"))?
         .to_string();
-    // Non-blocking only now (post-connect): F_GETFL/F_SETFL are
-    // rejected on kernel-control sockets that have not connected yet
-    // (EOPNOTSUPP). Same order as wireguard-go's utun setup.
     unsafe {
         let flags = libc::fcntl(fd, libc::F_GETFL);
         if flags < 0 || libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
             let e = io::Error::last_os_error();
-            log::warn!("utun: fcntl nonblock failed: {e}");
             libc::close(fd);
             return Err(e);
         }
@@ -216,16 +306,12 @@ fn open_tun(_name: &str) -> io::Result<(std::mem::ManuallyDrop<std::fs::File>, S
     ))
 }
 
-/// Strip the macOS utun 4-byte address-family header from a received
-/// frame. Returns the IP packet, or None if the frame is not for us.
 #[cfg(target_os = "macos")]
 fn utun_strip(frame: &[u8]) -> Option<&[u8]> {
     if frame.len() < 24 {
         return None;
     }
     let af = u32::from_be_bytes([frame[0], frame[1], frame[2], frame[3]]);
-    // Tolerate a little-endian kernel path (never observed, cheap to
-    // accept): both encodings put a small AF value in one end.
     let af = if af == libc::AF_INET as u32 || af == libc::AF_INET6 as u32 {
         af
     } else {
@@ -235,12 +321,9 @@ fn utun_strip(frame: &[u8]) -> Option<&[u8]> {
         return None;
     }
     let pkt = &frame[4..];
-    // Sanity: first nibble must be an IP version.
     matches!(pkt.first().map(|b| b >> 4), Some(4) | Some(6)).then_some(pkt)
 }
 
-/// Prepend the macOS utun 4-byte address-family header to an outgoing
-/// IP packet (AF_INET / AF_INET6 in network byte order).
 #[cfg(target_os = "macos")]
 fn utun_prepend(pkt: &[u8]) -> Vec<u8> {
     let af: u32 = if pkt.first().map(|b| b >> 4) == Some(6) {
@@ -260,11 +343,11 @@ mod mac_tests {
 
     #[test]
     fn utun_framing_roundtrip() {
-        let pkt = [0x45u8, 0x00, 0x00, 0x28]; // IPv4 header start
+        let pkt = [0x45u8, 0x00, 0x00, 0x28];
         let frame = utun_prepend(&pkt);
         assert_eq!(&frame[..4], &[0, 0, 0, libc::AF_INET as u8]);
         assert_eq!(utun_strip(&frame), Some(&pkt[..]));
-        let pkt6 = [0x60u8, 0x00, 0x00, 0x00]; // IPv6 header start
+        let pkt6 = [0x60u8, 0x00, 0x00, 0x00];
         let frame6 = utun_prepend(&pkt6);
         assert_eq!(&frame6[..4], &[0, 0, 0, libc::AF_INET6 as u8]);
         assert_eq!(utun_strip(&frame6), Some(&pkt6[..]));
@@ -272,14 +355,15 @@ mod mac_tests {
 
     #[test]
     fn utun_strip_rejects_garbage() {
-        assert!(utun_strip(&[0u8; 32]).is_none()); // AF 0
-        assert!(utun_strip(&[0, 0, 0, 2, 0x45]).is_none()); // too short
+        assert!(utun_strip(&[0u8; 32]).is_none());
+        assert!(utun_strip(&[0, 0, 0, 2, 0x45]).is_none());
     }
 }
 
 struct TunPhy {
     fd: RawFd,
-    rx_queue: Vec<Vec<u8>>,
+    mtu: usize,
+    rx_queue: VecDeque<Vec<u8>>,
 }
 
 struct PhyRx {
@@ -331,15 +415,8 @@ impl Device for TunPhy {
         &mut self,
         _t: smoltcp::time::Instant,
     ) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
-        if self.rx_queue.is_empty() {
-            return None;
-        }
-        Some((
-            PhyRx {
-                buf: self.rx_queue.remove(0),
-            },
-            PhyTx { fd: self.fd },
-        ))
+        let buf = self.rx_queue.pop_front()?;
+        Some((PhyRx { buf }, PhyTx { fd: self.fd }))
     }
     fn transmit(&mut self, _t: smoltcp::time::Instant) -> Option<Self::TxToken<'_>> {
         Some(PhyTx { fd: self.fd })
@@ -347,7 +424,7 @@ impl Device for TunPhy {
     fn capabilities(&self) -> DeviceCapabilities {
         let mut c = DeviceCapabilities::default();
         c.medium = Medium::Ip;
-        c.max_transmission_unit = 65535;
+        c.max_transmission_unit = self.mtu.max(576);
         c
     }
 }
@@ -357,7 +434,7 @@ impl Device for TunPhy {
 /// Byte queue with waker for the app-facing read side of TCP flows.
 #[derive(Default)]
 pub struct ByteQueue {
-    q: std::collections::VecDeque<u8>,
+    q: VecDeque<u8>,
     closed: bool,
     waker: Option<Waker>,
 }
@@ -378,10 +455,12 @@ impl ByteQueue {
 }
 
 /// Async stream bridging an established smoltcp TCP socket to a relay.
+/// Uses `PollSender` for proper waker-backed backpressure (no busy spin)
+/// and signals `tx_wake` on every queued chunk or shutdown.
 pub struct TunStream {
     from_stack: Arc<std::sync::Mutex<ByteQueue>>,
-    to_stack: tokio::sync::mpsc::Sender<Vec<u8>>,
-    write_space: Arc<Notify>,
+    to_stack: PollSender<Vec<u8>>,
+    tx_wake: Arc<Notify>,
 }
 
 impl AsyncRead for TunStream {
@@ -399,49 +478,57 @@ impl AsyncRead for TunStream {
             return TaskPoll::Pending;
         }
         let n = q.q.len().min(buf.remaining());
-        let mut tmp = vec![0u8; n];
-        for b in tmp.iter_mut() {
-            *b = q.q.pop_front().unwrap();
+        let (a, b) = q.q.as_slices();
+        let first = n.min(a.len());
+        buf.put_slice(&a[..first]);
+        if first < n {
+            buf.put_slice(&b[..n - first]);
         }
-        buf.put_slice(&tmp);
+        q.q.drain(..n);
         TaskPoll::Ready(Ok(()))
     }
 }
 
 impl AsyncWrite for TunStream {
     fn poll_write(
-        self: std::pin::Pin<&mut Self>,
+        mut self: std::pin::Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> TaskPoll<io::Result<usize>> {
-        use tokio::sync::mpsc::error::TrySendError;
-        match self.to_stack.try_send(buf.to_vec()) {
-            Ok(()) => TaskPoll::Ready(Ok(buf.len())),
-            Err(TrySendError::Full(_)) => {
-                // Woken by the engine loop after it drains the channel.
-                // Re-check after registering interest: notified() future
-                // pinned poll is unavailable here, so wake immediately —
-                // the engine loop's notify_one() covers the real wakeup.
-                self.write_space.notify_one();
-                cx.waker().wake_by_ref();
-                TaskPoll::Pending
+        if buf.is_empty() {
+            return TaskPoll::Ready(Ok(0));
+        }
+        match self.to_stack.poll_reserve(cx) {
+            TaskPoll::Ready(Ok(())) => {
+                if self.to_stack.send_item(buf.to_vec()).is_err() {
+                    return TaskPoll::Ready(Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "tun stack gone",
+                    )));
+                }
+                self.tx_wake.notify_one();
+                TaskPoll::Ready(Ok(buf.len()))
             }
-            Err(TrySendError::Closed(_)) => TaskPoll::Ready(Err(io::Error::new(
+            TaskPoll::Ready(Err(_)) => TaskPoll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "tun stack gone",
             ))),
+            TaskPoll::Pending => TaskPoll::Pending,
         }
     }
     fn poll_flush(
         self: std::pin::Pin<&mut Self>,
         _cx: &mut Context<'_>,
     ) -> TaskPoll<io::Result<()>> {
+        self.tx_wake.notify_one();
         TaskPoll::Ready(Ok(()))
     }
     fn poll_shutdown(
-        self: std::pin::Pin<&mut Self>,
+        mut self: std::pin::Pin<&mut Self>,
         _cx: &mut Context<'_>,
     ) -> TaskPoll<io::Result<()>> {
+        self.to_stack.close();
+        self.tx_wake.notify_one();
         TaskPoll::Ready(Ok(()))
     }
 }
@@ -450,21 +537,24 @@ struct TcpFlow {
     handle: SocketHandle,
     dst: SocketAddr,
     from_stack: Arc<std::sync::Mutex<ByteQueue>>,
-    to_stack: tokio::sync::mpsc::Receiver<Vec<u8>>,
-    write_space: Arc<Notify>,
+    to_stack: mpsc::Receiver<Vec<u8>>,
+    pending_tx: VecDeque<Vec<u8>>,
+    write_closed: bool,
+    fin_sent: bool,
 }
 
 struct UdpFlow {
     handle: SocketHandle,
-    /// datagrams from the app (tapped) -> relay task
-    to_relay: Option<tokio::sync::mpsc::Sender<Vec<u8>>>,
+    /// datagrams from the app -> relay task (`None` for DNS-only flows)
+    to_relay: Option<mpsc::Sender<Vec<u8>>>,
     /// datagrams from the relay -> stack
-    from_relay: tokio::sync::mpsc::Receiver<(SocketAddr, Vec<u8>)>,
-    last_seen: std::time::Instant,
+    from_relay: mpsc::Receiver<(SocketAddr, Vec<u8>)>,
+    last_seen: Instant,
 }
 
 // ---------------------------------------------------------------- serve
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub async fn serve(
     pool: crate::tunnel::ProxyPool,
     router: TproxyRouter,
@@ -476,133 +566,210 @@ pub async fn serve(
     *TUN_DEV.lock().unwrap() = Some(dev.clone());
     routes::tun_apply(&dev, TUN_ADDR, TUN_ADDR6, &server_ips)?;
     info!("tun: {dev} up ({TUN_ADDR}/{TUN_ADDR6}); default route via {dev}");
+    serve_fd(fd, TunServeOptions::default(), pool, router, bandwidth).await
+}
 
-    let async_fd =
-        tokio::io::unix::AsyncFd::new(unsafe { std::fs::File::from_raw_fd(libc::dup(fd)) })?;
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub async fn serve(
+    _pool: crate::tunnel::ProxyPool,
+    _router: TproxyRouter,
+    _bandwidth: usize,
+    _server_ips: Vec<Ipv4Addr>,
+) -> anyhow::Result<()> {
+    anyhow::bail!("tun::serve() is desktop-only; pass an existing fd to tun::serve_fd()")
+}
+
+/// Run the embedded smoltcp TCP/IP stack over an already-open TUN fd
+/// (Android `VpnService.establish().detachFd()`, desktop `open_tun`, or a
+/// socketpair in unit tests). Does NOT close `fd` on return unless the
+/// caller owns and closes it.
+pub async fn serve_fd(
+    fd: RawFd,
+    mut opts: TunServeOptions,
+    pool: crate::tunnel::ProxyPool,
+    router: TproxyRouter,
+    bandwidth: usize,
+) -> anyhow::Result<()> {
+    // Ensure non-blocking mode on the fd (Android detached VPN fds may be blocking).
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags >= 0 && (flags & libc::O_NONBLOCK) == 0 {
+            let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+    }
+    let dup_fd = unsafe { libc::dup(fd) };
+    if dup_fd < 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    let async_fd = tokio::io::unix::AsyncFd::new(FdOwner(dup_fd))?;
+
     let mut phy = TunPhy {
         fd,
-        rx_queue: Vec::new(),
+        mtu: opts.mtu,
+        rx_queue: VecDeque::new(),
     };
+    let start = Instant::now();
+    let now_smol = || smoltcp::time::Instant::from_millis(start.elapsed().as_millis() as i64);
 
     let cfg = IfaceConfig::new(HardwareAddress::Ip);
-    let mut iface = Interface::new(cfg, &mut phy, smoltcp::time::Instant::from_millis(0));
+    let mut iface = Interface::new(cfg, &mut phy, now_smol());
     iface.update_ip_addrs(|a| {
-        a.push(IpCidr::new(
-            IpAddress::Ipv4(Ipv4Addr::new(198, 18, 255, 254)),
-            32,
-        ))
-        .ok();
-        a.push(IpCidr::new(
-            IpAddress::Ipv6("fc00:ffff:ffff:fffe::1".parse::<Ipv6Addr>().unwrap()),
-            128,
-        ))
-        .ok();
+        a.push(IpCidr::new(IpAddress::Ipv4(opts.tun_v4), 32)).ok();
+        a.push(IpCidr::new(IpAddress::Ipv6(opts.tun_v6), 128)).ok();
     });
-    // Accept packets addressed to ANY destination (we ARE the router).
     iface.set_any_ip(true);
 
     let mut sockets = SocketSet::new(Vec::new());
     let mut tcp_flows: HashMap<FlowKey, TcpFlow> = HashMap::new();
     let mut udp_flows: HashMap<FlowKey, UdpFlow> = HashMap::new();
-    let fake_map = router.fake_map.clone();
+    let tx_wake = Arc::new(Notify::new());
+    let mut last_maintenance = Instant::now();
+    let mut read_buf = vec![0u8; 65535];
 
-    let mut tick: u64 = 0;
+    let mut shutdown_rx = opts.shutdown.take();
+    let mut pending_packets: Vec<Vec<u8>> = Vec::new();
+
     loop {
-        // ---- input: TUN readable (packets) — everything else rides the
-        // 20ms tick (channel drains, timers, maintenance).
-        {
-            let mut pending: Vec<Vec<u8>> = Vec::new();
-            tokio::select! {
-                ready = async_fd.readable() => {
-                    let mut guard = match ready {
-                        Ok(g) => g,
-                        Err(e) => return Err(anyhow::anyhow!("tun fd: {}", e)),
-                    };
-                    loop {
-                        let mut buf = vec![0u8; 65535];
-                        let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
-                        if n <= 0 {
-                            break;
-                        }
-                        buf.truncate(n as usize);
-                        #[cfg(target_os = "macos")]
-                        let Some(buf) = utun_strip(&buf).map(|p| p.to_vec()) else {
-                            continue;
-                        };
-                        pending.push(buf);
-                    }
-                    guard.clear_ready();
-                }
-                _ = tokio::time::sleep(std::time::Duration::from_millis(20)) => {}
-            }
-            for pkt in pending {
-                dispatch_ingress(
-                    &pkt,
-                    &mut phy,
-                    &mut sockets,
-                    &mut tcp_flows,
-                    &mut udp_flows,
-                    &fake_map,
-                    &router,
-                    &pool,
-                    bandwidth,
-                );
+        if let Some(rx) = &shutdown_rx {
+            if *rx.borrow() {
+                info!("tun: shutdown requested");
+                break;
             }
         }
 
-        // ---- pump app->stack channel data into TCP sockets
+        // Wait until TUN readable, relay produces outbound data/close,
+        // shutdown fires, or smoltcp's next timer / 20ms fallback elapses.
+        let poll_wait = iface
+            .poll_delay(now_smol(), &sockets)
+            .map(|d| {
+                Duration::from_micros(d.total_micros())
+                    .clamp(Duration::from_millis(1), Duration::from_millis(25))
+            })
+            .unwrap_or(Duration::from_millis(25));
+
+        pending_packets.clear();
+        tokio::select! {
+            ready = async_fd.readable() => {
+                let mut guard = match ready {
+                    Ok(g) => g,
+                    Err(e) => return Err(anyhow::anyhow!("tun fd: {}", e)),
+                };
+                loop {
+                    let n = unsafe {
+                        libc::read(fd, read_buf.as_mut_ptr() as *mut libc::c_void, read_buf.len())
+                    };
+                    if n <= 0 {
+                        if n == 0 {
+                            info!("tun: fd reached EOF");
+                            return Ok(());
+                        }
+                        break;
+                    }
+                    let slice = &read_buf[..n as usize];
+                    #[cfg(target_os = "macos")]
+                    let Some(pkt) = utun_strip(slice) else {
+                        continue;
+                    };
+                    #[cfg(not(target_os = "macos"))]
+                    let pkt = slice;
+                    pending_packets.push(pkt.to_vec());
+                    if pending_packets.len() >= 128 {
+                        break;
+                    }
+                }
+                guard.clear_ready();
+            }
+            _ = tx_wake.notified() => {}
+            _ = tokio::time::sleep(poll_wait) => {}
+            _ = wait_shutdown(&mut shutdown_rx) => {
+                info!("tun: shutdown signal received");
+                break;
+            }
+        }
+
+        for pkt in pending_packets.drain(..) {
+            dispatch_ingress(
+                &pkt,
+                &mut phy,
+                &mut sockets,
+                &mut tcp_flows,
+                &mut udp_flows,
+                &router,
+                &pool,
+                bandwidth,
+                &opts,
+                &tx_wake,
+            );
+        }
+
+        // ---- pump app->stack channel data into TCP sockets in strict FIFO order
         let keys: Vec<FlowKey> = tcp_flows.keys().cloned().collect();
         for k in keys {
             let Some(flow) = tcp_flows.get_mut(&k) else {
                 continue;
             };
-            let mut woke = false;
-            while let Ok(data) = flow.to_stack.try_recv() {
-                let sock = sockets.get_mut::<TcpSocket>(flow.handle);
-                if sock.can_send() {
-                    if sock.send_slice(&data).is_err() {
-                        break;
-                    }
-                    woke = true;
-                } else {
-                    // socket send buffer full: hold the datagram back
-                    // (re-inject by closing over the value — simplest:
-                    // drop; TCP relays retransmit at their layer? No —
-                    // data loss! Instead stash into a pending vec.
-                    PENDING_TX.lock().unwrap().push((k, data));
+            let sock = sockets.get_mut::<TcpSocket>(flow.handle);
+            while let Some(front) = flow.pending_tx.front() {
+                if !sock.can_send() {
                     break;
                 }
+                match sock.send_slice(front) {
+                    Ok(sent) if sent == front.len() => {
+                        flow.pending_tx.pop_front();
+                    }
+                    Ok(sent) if sent > 0 => {
+                        flow.pending_tx[0].drain(..sent);
+                        break;
+                    }
+                    _ => break,
+                }
             }
-            if woke {
-                flow.write_space.notify_one();
+            if flow.pending_tx.is_empty() && !flow.write_closed {
+                loop {
+                    match flow.to_stack.try_recv() {
+                        Ok(data) => {
+                            if sock.can_send() {
+                                match sock.send_slice(&data) {
+                                    Ok(sent) if sent == data.len() => {}
+                                    Ok(sent) if sent > 0 => {
+                                        flow.pending_tx.push_back(data[sent..].to_vec());
+                                        break;
+                                    }
+                                    _ => {
+                                        flow.pending_tx.push_back(data);
+                                        break;
+                                    }
+                                }
+                            } else {
+                                flow.pending_tx.push_back(data);
+                                break;
+                            }
+                        }
+                        Err(mpsc::error::TryRecvError::Empty) => break,
+                        Err(mpsc::error::TryRecvError::Disconnected) => {
+                            flow.write_closed = true;
+                            break;
+                        }
+                    }
+                }
             }
-        }
-        // retry held writes
-        let held: Vec<(FlowKey, Vec<u8>)> = std::mem::take(&mut *PENDING_TX.lock().unwrap());
-        for (k, data) in held {
-            let can = tcp_flows
-                .get(&k)
-                .map(|f| sockets.get_mut::<TcpSocket>(f.handle).can_send())
-                .unwrap_or(false);
-            if can {
-                let flow = tcp_flows.get_mut(&k).unwrap();
-                let sock = sockets.get_mut::<TcpSocket>(flow.handle);
-                let _ = sock.send_slice(&data);
-                flow.write_space.notify_one();
-            } else {
-                PENDING_TX.lock().unwrap().push((k, data));
+            if flow.write_closed && flow.pending_tx.is_empty() && !flow.fin_sent {
+                sock.close();
+                flow.fin_sent = true;
             }
         }
 
-        // ---- run the stack
-        let now = smoltcp::time::Instant::from_millis((tick * 20) as i64);
+        // ---- run the stack with real monotonic time
+        let now = now_smol();
         iface.poll(now, &mut phy, &mut sockets);
-        if tick % 25 == 0 {
+        if last_maintenance.elapsed() >= Duration::from_millis(500) {
             iface.poll_maintenance(now);
+            last_maintenance = Instant::now();
         }
 
         // ---- TCP sockets -> app channels; close detection
         let keys: Vec<FlowKey> = tcp_flows.keys().cloned().collect();
+        let mut closed_tcp = Vec::new();
         for k in keys {
             let Some(flow) = tcp_flows.get_mut(&k) else {
                 continue;
@@ -621,9 +788,15 @@ pub async fn serve(
             let sock = sockets.get_mut::<TcpSocket>(flow.handle);
             let state = sock.state();
             let closed = state == smoltcp::socket::tcp::State::Closed
-                || (!sock.is_active() && flow.from_stack.lock().unwrap().q.is_empty());
+                || (!sock.is_active()
+                    && state != smoltcp::socket::tcp::State::Listen
+                    && flow.from_stack.lock().unwrap().q.is_empty());
             if closed {
-                let flow = tcp_flows.remove(&k).unwrap();
+                closed_tcp.push(k);
+            }
+        }
+        for k in closed_tcp {
+            if let Some(flow) = tcp_flows.remove(&k) {
                 flow.from_stack.lock().unwrap().close();
                 sockets.remove(flow.handle);
                 debug!("tun: tcp {} -> {} closed", k.0, flow.dst);
@@ -632,59 +805,91 @@ pub async fn serve(
 
         // ---- UDP: relay channels both ways
         let keys: Vec<FlowKey> = udp_flows.keys().cloned().collect();
+        let mut sent_udp = false;
         for k in keys {
             let Some(flow) = udp_flows.get_mut(&k) else {
                 continue;
             };
-            // relay -> stack
+            let sock = sockets.get_mut::<UdpSocket>(flow.handle);
             while let Ok((back_src, data)) = flow.from_relay.try_recv() {
-                let sock = sockets.get_mut::<UdpSocket>(flow.handle);
-                let ep = to_smoltcp_ep(back_src);
-                if sock.send_slice(&data, ep).is_err() {
+                if sock.send_slice(&data, to_smoltcp_ep(back_src)).is_err() {
                     warn!("tun: udp send_slice failed (buffer full)");
+                } else {
+                    flow.last_seen = Instant::now();
+                    sent_udp = true;
                 }
             }
-            // stack -> relay (datagrams the socket received)
-            {
-                let sock = sockets.get_mut::<UdpSocket>(flow.handle);
-                while sock.can_recv() {
-                    let mut tmp = vec![0u8; 65535];
-                    match sock.recv_slice(&mut tmp) {
-                        Ok((n, meta)) => {
-                            let _src = SocketAddr::new(
-                                match meta.endpoint.addr {
-                                    IpAddress::Ipv4(v4) => IpAddr::V4(v4),
-                                    IpAddress::Ipv6(v6) => IpAddr::V6(v6),
-                                },
-                                meta.endpoint.port,
-                            );
-                            tmp.truncate(n);
-                            if let Some(tx) = &flow.to_relay {
-                                if tx.try_send(tmp.clone()).is_err() {
-                                    break; // relay busy
-                                }
+            while sock.can_recv() {
+                let mut tmp = vec![0u8; 65535];
+                match sock.recv_slice(&mut tmp) {
+                    Ok((n, _meta)) => {
+                        tmp.truncate(n);
+                        flow.last_seen = Instant::now();
+                        if let Some(tx) = &flow.to_relay {
+                            if tx.try_send(tmp).is_err() {
+                                break;
                             }
-                            // DNS flows have no relay task: the engine
-                            // answered locally (to_relay None).
                         }
-                        Err(_) => break,
                     }
+                    Err(_) => break,
                 }
             }
         }
-        udp_flows.retain(|k, f| {
-            let alive = f.last_seen.elapsed() < std::time::Duration::from_secs(30);
-            if !alive {
+        if sent_udp {
+            iface.poll(now_smol(), &mut phy, &mut sockets);
+        }
+
+        // Reap expired UDP flows AND remove their sockets from SocketSet.
+        let expired: Vec<FlowKey> = udp_flows
+            .iter()
+            .filter(|(_, f)| f.last_seen.elapsed() >= Duration::from_secs(30))
+            .map(|(k, _)| *k)
+            .collect();
+        for k in expired {
+            if let Some(f) = udp_flows.remove(&k) {
+                sockets.remove(f.handle);
                 debug!("tun: udp {k:?} reaped");
             }
-            alive
-        });
+        }
+    }
 
-        tick += 1;
+    // Clean teardown of all flows.
+    for (_, flow) in tcp_flows.drain() {
+        flow.from_stack.lock().unwrap().close();
+        sockets.remove(flow.handle);
+    }
+    for (_, flow) in udp_flows.drain() {
+        sockets.remove(flow.handle);
+    }
+    Ok(())
+}
+
+struct FdOwner(RawFd);
+impl std::os::unix::io::AsRawFd for FdOwner {
+    fn as_raw_fd(&self) -> RawFd {
+        self.0
+    }
+}
+impl Drop for FdOwner {
+    fn drop(&mut self) {
+        unsafe {
+            libc::close(self.0);
+        }
     }
 }
 
-static PENDING_TX: std::sync::Mutex<Vec<(FlowKey, Vec<u8>)>> = std::sync::Mutex::new(Vec::new());
+async fn wait_shutdown(rx: &mut Option<watch::Receiver<bool>>) {
+    match rx {
+        Some(r) => {
+            while !*r.borrow() {
+                if r.changed().await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            }
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
 
 fn to_smoltcp_ep(a: SocketAddr) -> IpEndpoint {
     IpEndpoint::new(
@@ -704,10 +909,11 @@ fn dispatch_ingress(
     sockets: &mut SocketSet,
     tcp_flows: &mut HashMap<FlowKey, TcpFlow>,
     udp_flows: &mut HashMap<FlowKey, UdpFlow>,
-    fake_map: &Arc<dns::FakeIpMap>,
     router: &TproxyRouter,
     pool: &crate::tunnel::ProxyPool,
     bandwidth: usize,
+    opts: &TunServeOptions,
+    tx_wake: &Arc<Notify>,
 ) {
     let Some((src_ip, dst_ip, proto, off)) = parse_ip(pkt) else {
         return;
@@ -715,7 +921,7 @@ fn dispatch_ingress(
     match proto {
         6 => {
             if pkt.len() < off + 20 {
-                phy.rx_queue.push(pkt.to_vec());
+                phy.rx_queue.push_back(pkt.to_vec());
                 return;
             }
             let sport = u16::from_be_bytes([pkt[off], pkt[off + 1]]);
@@ -725,42 +931,71 @@ fn dispatch_ingress(
                 SocketAddr::new(src_ip, sport),
                 SocketAddr::new(dst_ip, dport),
             );
+            // In FakeIP mode, drop Private DNS (DoT :853) with RST (no listener)
+            // so Android opportunistic Private DNS immediately uses VPN DNS :53.
+            if opts.drop_dot_853 && dport == 853 && opts.dns_mode == "fakeip" {
+                phy.rx_queue.push_back(pkt.to_vec());
+                return;
+            }
             if flags & 0x12 == 0x02 && !tcp_flows.contains_key(&key) {
-                // New connection: listening socket on the ORIGINAL dst.
-                let rx = TcpBuffer::new(vec![0u8; 128 * 1024]);
-                let tx = TcpBuffer::new(vec![0u8; 128 * 1024]);
+                let buf_sz = if opts.mtu <= 2000 {
+                    64 * 1024
+                } else {
+                    128 * 1024
+                };
+                let rx = TcpBuffer::new(vec![0u8; buf_sz]);
+                let tx = TcpBuffer::new(vec![0u8; buf_sz]);
                 let mut sock = TcpSocket::new(rx, tx);
                 if sock.listen(to_smoltcp_ep(key.1)).is_err() {
                     warn!("tun: listen {} failed", key.1);
                     return;
                 }
                 let handle = sockets.add(sock);
-                let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+                let (tx_ch, rx_ch) = mpsc::channel::<Vec<u8>>(64);
                 let from_stack = Arc::new(std::sync::Mutex::new(ByteQueue::default()));
-                let write_space = Arc::new(Notify::new());
+                let stream = TunStream {
+                    from_stack: from_stack.clone(),
+                    to_stack: PollSender::new(tx_ch),
+                    tx_wake: tx_wake.clone(),
+                };
                 debug!("tun: tcp flow {} -> {}", key.0, key.1);
-                spawn_tcp_relay(
-                    key,
-                    TunStream {
-                        from_stack: from_stack.clone(),
-                        to_stack: tx,
-                        write_space: write_space.clone(),
-                    },
-                    router.clone(),
-                    pool.clone(),
-                    bandwidth,
-                );
+                if dport == 53 && opts.dns_mode != "off" {
+                    spawn_dns_tcp_relay(
+                        stream,
+                        dst_ip,
+                        router.clone(),
+                        pool.clone(),
+                        opts.dns_mode.clone(),
+                        opts.aaaa,
+                        opts.v6_intercept,
+                        opts.fakeip_filter.clone(),
+                        opts.tailscale.clone(),
+                    );
+                } else {
+                    spawn_tcp_relay(
+                        key,
+                        stream,
+                        router.clone(),
+                        pool.clone(),
+                        bandwidth,
+                        opts.tailscale.clone(),
+                        opts.routing_override.clone(),
+                    );
+                }
                 tcp_flows.insert(
                     key,
                     TcpFlow {
                         handle,
                         dst: key.1,
                         from_stack,
-                        to_stack: rx,
-                        write_space,
+                        to_stack: rx_ch,
+                        pending_tx: VecDeque::new(),
+                        write_closed: false,
+                        fin_sent: false,
                     },
                 );
             }
+            phy.rx_queue.push_back(pkt.to_vec());
         }
         17 => {
             if pkt.len() < off + 8 {
@@ -776,36 +1011,25 @@ fn dispatch_ingress(
                 .get(off + 8..off + ulen.min(pkt.len() - off))
                 .unwrap_or(&[]);
 
-            if dport == 53 {
-                // Local fake-IP DNS: answer immediately via a flow socket.
-                if let Some(resp) = answer_dns_locally(fake_map, payload) {
-                    ensure_udp_flow(sockets, udp_flows, &key, dst, None, dummy_from_relay());
-                    let handle = udp_flows.get(&key).map(|f| f.handle).unwrap();
-                    let sock = sockets.get_mut::<UdpSocket>(handle);
-                    if sock.send_slice(&resp, to_smoltcp_ep(src)).is_err() {
-                        warn!("tun: dns answer send failed");
-                    }
-                    if let Some(f) = udp_flows.get_mut(&key) {
-                        f.last_seen = std::time::Instant::now();
-                    }
-                }
-                // not fed to smoltcp: handled entirely here
+            if dport == 53 && opts.dns_mode != "off" {
+                handle_dns_udp(
+                    sockets, udp_flows, key, src, dst, payload, router, pool, opts, tx_wake,
+                );
                 return;
             }
 
-            // General UDP: create/refresh the flow; feed smoltcp (the
-            // socket bound to `dst` receives the datagram), then the
-            // engine loop forwards it to the relay task.
             if !udp_flows.contains_key(&key) {
-                let (to_relay_tx, to_relay_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
-                let (from_relay_tx, from_relay_rx) =
-                    tokio::sync::mpsc::channel::<(SocketAddr, Vec<u8>)>(64);
+                let (to_relay_tx, to_relay_rx) = mpsc::channel::<Vec<u8>>(64);
+                let (from_relay_tx, from_relay_rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(64);
                 spawn_udp_relay(
                     key,
                     to_relay_rx,
                     from_relay_tx,
                     router.clone(),
                     pool.clone(),
+                    opts.tailscale.clone(),
+                    opts.routing_override.clone(),
+                    tx_wake.clone(),
                 );
                 ensure_udp_flow(
                     sockets,
@@ -817,21 +1041,236 @@ fn dispatch_ingress(
                 );
             }
             if let Some(f) = udp_flows.get_mut(&key) {
-                f.last_seen = std::time::Instant::now();
+                f.last_seen = Instant::now();
             }
-            phy.rx_queue.push(pkt.to_vec());
+            phy.rx_queue.push_back(pkt.to_vec());
         }
         _ => {}
     }
-    // Everything (TCP incl. the SYN) goes through smoltcp too.
-    if proto == 6 {
-        phy.rx_queue.push(pkt.to_vec());
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_dns_udp(
+    sockets: &mut SocketSet,
+    udp_flows: &mut HashMap<FlowKey, UdpFlow>,
+    key: FlowKey,
+    src: SocketAddr,
+    dst: SocketAddr,
+    payload: &[u8],
+    router: &TproxyRouter,
+    pool: &crate::tunnel::ProxyPool,
+    opts: &TunServeOptions,
+    tx_wake: &Arc<Notify>,
+) {
+    let Some(q) = dns::proto::parse_query(payload) else {
+        return;
+    };
+    let (ts_dns_port, is_ts, ts_proxy_fb) = {
+        let ts = opts.tailscale.read().unwrap();
+        let hit = dst.ip() == IpAddr::V4(TAILSCALE_DNS_IP) || ts.is_tailnet_domain(&q.domain);
+        (ts.dns_port, hit, ts.route_via_proxy_fallback)
+    };
+    let is_filtered = opts
+        .fakeip_filter
+        .read()
+        .unwrap()
+        .iter()
+        .any(|f| suffix_matches(&q.domain, f));
+
+    let sync_reply = if is_ts && (ts_dns_port != 0 || ts_proxy_fb) {
+        None
+    } else if opts.dns_mode == "fakeip" && !is_filtered {
+        match q.qtype {
+            dns::proto::QTYPE_A => Some(dns::proto::build_a_response(
+                &q,
+                router.fake_map.assign_v4(&q.domain),
+            )),
+            dns::proto::QTYPE_AAAA => {
+                let fake_v6 = match opts.aaaa {
+                    dns::AaaaMode::Fake => true,
+                    dns::AaaaMode::Empty => false,
+                    dns::AaaaMode::Auto => opts.v6_intercept,
+                };
+                if fake_v6 {
+                    Some(dns::proto::build_aaaa_response(
+                        &q,
+                        router.fake_map.assign_v6(&q.domain),
+                    ))
+                } else {
+                    Some(dns::proto::build_empty_response(&q))
+                }
+            }
+            dns::proto::QTYPE_PTR => Some(dns::proto::build_nxdomain(&q)),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    if let Some(resp) = sync_reply {
+        if !udp_flows.contains_key(&key) {
+            let (_tx, rx) = mpsc::channel(1);
+            ensure_udp_flow(sockets, udp_flows, &key, dst, None, rx);
+        }
+        if let Some(f) = udp_flows.get_mut(&key) {
+            let sock = sockets.get_mut::<UdpSocket>(f.handle);
+            if sock.send_slice(&resp, to_smoltcp_ep(src)).is_err() {
+                warn!("tun: dns answer send failed");
+            }
+            f.last_seen = Instant::now();
+            tx_wake.notify_one();
+        }
+        return;
+    }
+
+    // Async DNS resolution (Tailscale MagicDNS, tunnel DNS, fakeip_filter, or non-A/AAAA).
+    let (async_tx, async_rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(8);
+    if !udp_flows.contains_key(&key) {
+        ensure_udp_flow(sockets, udp_flows, &key, dst, None, async_rx);
+    } else if let Some(f) = udp_flows.get_mut(&key) {
+        f.from_relay = async_rx;
+        f.last_seen = Instant::now();
+    }
+    let query = payload.to_vec();
+    let dst_ip = dst.ip();
+    let router = router.clone();
+    let pool = pool.clone();
+    let dns_mode = opts.dns_mode.clone();
+    let aaaa = opts.aaaa;
+    let v6_intercept = opts.v6_intercept;
+    let fakeip_filter = opts.fakeip_filter.clone();
+    let tailscale = opts.tailscale.clone();
+    let wake = tx_wake.clone();
+    tokio::spawn(async move {
+        if let Ok(resp) = resolve_dns_async(
+            query,
+            dst_ip,
+            &router,
+            &pool,
+            &dns_mode,
+            aaaa,
+            v6_intercept,
+            &fakeip_filter,
+            &tailscale,
+        )
+        .await
+        {
+            let _ = async_tx.send((src, resp)).await;
+            wake.notify_one();
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn resolve_dns_async(
+    query: Vec<u8>,
+    dst_ip: IpAddr,
+    router: &TproxyRouter,
+    pool: &crate::tunnel::ProxyPool,
+    dns_mode: &str,
+    aaaa: dns::AaaaMode,
+    v6_intercept: bool,
+    fakeip_filter: &Arc<RwLock<Vec<String>>>,
+    tailscale: &Arc<RwLock<TailscaleBridgeState>>,
+) -> io::Result<Vec<u8>> {
+    let q_domain = dns::proto::parse_query(&query).map(|q| q.domain);
+    let (ts_dns_port, is_ts, ts_proxy_fb) = {
+        let ts = tailscale.read().unwrap();
+        let hit = dst_ip == IpAddr::V4(TAILSCALE_DNS_IP)
+            || q_domain
+                .as_deref()
+                .map(|d| ts.is_tailnet_domain(d))
+                .unwrap_or(false);
+        (ts.dns_port, hit, ts.route_via_proxy_fallback)
+    };
+    if is_ts && ts_dns_port != 0 {
+        return query_udp_local(ts_dns_port, &query).await;
+    }
+    if is_ts && ts_proxy_fb {
+        return dns::query_once(pool.clone(), &query).await;
+    }
+    if dns_mode == "fakeip" {
+        dns::answer_fakeip(
+            router.fake_map.clone(),
+            aaaa,
+            v6_intercept,
+            fakeip_filter.clone(),
+            router.direct.resolver(),
+            pool.clone(),
+            query,
+        )
+        .await
+    } else {
+        dns::query_once(pool.clone(), &query).await
     }
 }
 
-/// A throwaway receiver for DNS-only flows (no relay task).
-fn dummy_from_relay() -> tokio::sync::mpsc::Receiver<(SocketAddr, Vec<u8>)> {
-    tokio::sync::mpsc::channel(1).1
+async fn query_udp_local(port: u16, query: &[u8]) -> io::Result<Vec<u8>> {
+    let sock = TokioUdpSocket::bind("127.0.0.1:0").await?;
+    sock.send_to(query, SocketAddr::from(([127, 0, 0, 1], port)))
+        .await?;
+    let mut buf = vec![0u8; 4096];
+    let (n, _) = tokio::time::timeout(Duration::from_secs(4), sock.recv_from(&mut buf))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "tailscale dns timeout"))??;
+    buf.truncate(n);
+    Ok(buf)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_dns_tcp_relay(
+    mut stream: TunStream,
+    dst_ip: IpAddr,
+    router: TproxyRouter,
+    pool: crate::tunnel::ProxyPool,
+    dns_mode: String,
+    aaaa: dns::AaaaMode,
+    v6_intercept: bool,
+    fakeip_filter: Arc<RwLock<Vec<String>>>,
+    tailscale: Arc<RwLock<TailscaleBridgeState>>,
+) {
+    tokio::spawn(async move {
+        loop {
+            let mut hdr = [0u8; 2];
+            if !tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut hdr))
+                .await
+                .map(|r| r.is_ok())
+                .unwrap_or(false)
+            {
+                break;
+            }
+            let len = u16::from_be_bytes(hdr) as usize;
+            if len == 0 {
+                break;
+            }
+            let mut q = vec![0u8; len];
+            if stream.read_exact(&mut q).await.is_err() {
+                break;
+            }
+            let Ok(resp) = resolve_dns_async(
+                q,
+                dst_ip,
+                &router,
+                &pool,
+                &dns_mode,
+                aaaa,
+                v6_intercept,
+                &fakeip_filter,
+                &tailscale,
+            )
+            .await
+            else {
+                break;
+            };
+            let mut frame = Vec::with_capacity(2 + resp.len());
+            frame.put_u16(resp.len() as u16);
+            frame.extend_from_slice(&resp);
+            if stream.write_all(&frame).await.is_err() {
+                break;
+            }
+            let _ = stream.flush().await;
+        }
+    });
 }
 
 fn ensure_udp_flow(
@@ -839,8 +1278,8 @@ fn ensure_udp_flow(
     udp_flows: &mut HashMap<FlowKey, UdpFlow>,
     key: &FlowKey,
     bind_dst: SocketAddr,
-    to_relay: Option<tokio::sync::mpsc::Sender<Vec<u8>>>,
-    from_relay: tokio::sync::mpsc::Receiver<(SocketAddr, Vec<u8>)>,
+    to_relay: Option<mpsc::Sender<Vec<u8>>>,
+    from_relay: mpsc::Receiver<(SocketAddr, Vec<u8>)>,
 ) {
     if udp_flows.contains_key(key) {
         return;
@@ -859,10 +1298,126 @@ fn ensure_udp_flow(
             handle,
             to_relay,
             from_relay,
-            last_seen: std::time::Instant::now(),
+            last_seen: Instant::now(),
         },
     );
-    let _ = udp_flows.get(key);
+}
+
+#[derive(Debug, Clone, Copy)]
+enum RouteTarget {
+    TailscaleBridge { socks_port: u16, udp_port: u16 },
+    Tunnel,
+    Direct,
+}
+
+fn classify_dst(
+    router: &TproxyRouter,
+    dst: SocketAddr,
+    tailscale: &Arc<RwLock<TailscaleBridgeState>>,
+    routing_override: &Arc<RwLock<RoutingModeOverride>>,
+) -> (
+    crate::socks5::proto::Addr,
+    crate::routing::Decision,
+    RouteTarget,
+) {
+    let maybe_domain = router.fake_map.lookup(dst.ip());
+    let (socks_port, udp_port, is_ts, ts_proxy_fb) = {
+        let ts = tailscale.read().unwrap();
+        let hit = ts.is_tailnet_ip(dst.ip())
+            || maybe_domain
+                .as_deref()
+                .map(|d| ts.is_tailnet_domain(d))
+                .unwrap_or(false);
+        (ts.socks_port, ts.udp_port, hit, ts.route_via_proxy_fallback)
+    };
+    let addr = match &maybe_domain {
+        Some(domain) => {
+            crate::socks5::proto::Addr::DomainName(domain.as_bytes().to_vec(), dst.port())
+        }
+        None => crate::socks5::proto::Addr::SocketAddr(dst),
+    };
+    if is_ts {
+        if socks_port != 0 {
+            return (
+                addr,
+                crate::routing::Decision::proxy(),
+                RouteTarget::TailscaleBridge {
+                    socks_port,
+                    udp_port,
+                },
+            );
+        }
+        if ts_proxy_fb {
+            return (addr, crate::routing::Decision::proxy(), RouteTarget::Tunnel);
+        }
+    }
+    let ov = *routing_override.read().unwrap();
+    let decision = match ov {
+        RoutingModeOverride::Global => crate::routing::Decision::proxy(),
+        RoutingModeOverride::Direct => crate::routing::Decision::direct(),
+        RoutingModeOverride::Rules => match &maybe_domain {
+            Some(domain) => router.routing.decide(Target::Domain(domain)),
+            None => router.routing.decide(Target::Ip(dst.ip())),
+        },
+    };
+    let target = match decision.action {
+        Action::Proxy => RouteTarget::Tunnel,
+        Action::Direct => RouteTarget::Direct,
+    };
+    (addr, decision, target)
+}
+
+async fn dial_local_socks5(socks_port: u16, dst: SocketAddr) -> io::Result<TcpStream> {
+    let mut s = TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], socks_port))).await?;
+    let _ = s.set_nodelay(true);
+    s.write_all(&[0x05, 0x01, 0x00]).await?;
+    let mut greet = [0u8; 2];
+    s.read_exact(&mut greet).await?;
+    if greet != [0x05, 0x00] {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "tailscale socks5 auth rejected",
+        ));
+    }
+    let mut req = vec![0x05, 0x01, 0x00];
+    match dst.ip() {
+        IpAddr::V4(v4) => {
+            req.push(0x01);
+            req.extend_from_slice(&v4.octets());
+        }
+        IpAddr::V6(v6) => {
+            req.push(0x04);
+            req.extend_from_slice(&v6.octets());
+        }
+    }
+    req.extend_from_slice(&dst.port().to_be_bytes());
+    s.write_all(&req).await?;
+    let mut hdr = [0u8; 4];
+    s.read_exact(&mut hdr).await?;
+    if hdr[1] != 0x00 {
+        return Err(io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            format!("tailscale socks5 connect failed: rep={}", hdr[1]),
+        ));
+    }
+    match hdr[3] {
+        0x01 => {
+            let mut rest = [0u8; 6];
+            s.read_exact(&mut rest).await?;
+        }
+        0x04 => {
+            let mut rest = [0u8; 18];
+            s.read_exact(&mut rest).await?;
+        }
+        0x03 => {
+            let mut len = [0u8; 1];
+            s.read_exact(&mut len).await?;
+            let mut rest = vec![0u8; len[0] as usize + 2];
+            s.read_exact(&mut rest).await?;
+        }
+        _ => {}
+    }
+    Ok(s)
 }
 
 fn spawn_tcp_relay(
@@ -871,13 +1426,28 @@ fn spawn_tcp_relay(
     mut router: TproxyRouter,
     pool: crate::tunnel::ProxyPool,
     bandwidth: usize,
+    tailscale: Arc<RwLock<TailscaleBridgeState>>,
+    routing_override: Arc<RwLock<RoutingModeOverride>>,
 ) {
     tokio::spawn(async move {
         let dst = key.1;
         let half_close = router.direct.relay_tuning().half_close_duration();
-        let (addr, decision) = route_dst(&router, dst);
-        match decision.action {
-            Action::Proxy => match pool.connect(decision.server.as_deref(), addr, None).await {
+        let (addr, decision, target) = classify_dst(&router, dst, &tailscale, &routing_override);
+        match target {
+            RouteTarget::TailscaleBridge { socks_port, .. } => {
+                match dial_local_socks5(socks_port, dst).await {
+                    Ok(remote) => {
+                        debug!("tun: relay {dst} via tailscale tsnet");
+                        let proxy = Proxy::new(stream, remote, bandwidth)
+                            .with_half_close_timeout(half_close)
+                            .with_label("tsnet");
+                        let _ = std::pin::pin!(proxy).await;
+                    }
+                    Err(e) => debug!("tun: relay {dst} tailscale failed: {e}"),
+                }
+            }
+            RouteTarget::Tunnel => match pool.connect(decision.server.as_deref(), addr, None).await
+            {
                 Ok(remote) => {
                     debug!("tun: relay {dst} tunneled");
                     let proxy = Proxy::new(stream, remote, bandwidth)
@@ -887,7 +1457,7 @@ fn spawn_tcp_relay(
                 }
                 Err(e) => debug!("tun: relay {dst} tunnel failed: {e}"),
             },
-            Action::Direct => match router.direct.connect(addr).await {
+            RouteTarget::Direct => match router.direct.connect(addr).await {
                 Ok(remote) => {
                     debug!("tun: relay {dst} direct");
                     let proxy = Proxy::new(stream, remote, bandwidth)
@@ -901,103 +1471,172 @@ fn spawn_tcp_relay(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_udp_relay(
     key: FlowKey,
-    mut to_relay: tokio::sync::mpsc::Receiver<Vec<u8>>,
-    from_relay: tokio::sync::mpsc::Sender<(SocketAddr, Vec<u8>)>,
+    mut to_relay: mpsc::Receiver<Vec<u8>>,
+    from_relay: mpsc::Sender<(SocketAddr, Vec<u8>)>,
     router: TproxyRouter,
     pool: crate::tunnel::ProxyPool,
+    tailscale: Arc<RwLock<TailscaleBridgeState>>,
+    routing_override: Arc<RwLock<RoutingModeOverride>>,
+    tx_wake: Arc<Notify>,
 ) {
-    use bytes::BufMut;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     tokio::spawn(async move {
         let dst = key.1;
-        let (addr, decision) = route_dst(&router, dst);
+        let src = key.0;
+        let (addr, decision, target) = classify_dst(&router, dst, &tailscale, &routing_override);
         let target_text = match &addr {
             crate::socks5::proto::Addr::SocketAddr(a) => format!("{a}"),
             crate::socks5::proto::Addr::DomainName(h, p) => {
                 format!("{}:{p}", String::from_utf8_lossy(h))
             }
         };
-        // UDP relays use the TUNNEL only (direct UDP flows over TCP make
-        // no sense; direct UDP is future work via a marked UDP socket).
-        let mut stream = match pool
-            .connect(decision.server.as_deref(), crate::udp::magic_addr(), None)
-            .await
-        {
-            Ok(s) => s,
-            Err(e) => {
-                debug!("tun udp {dst}: tunnel connect failed: {e}");
-                return;
-            }
-        };
-        let action = decision.action;
-        // hello: destination (domain for fake tokens, ip otherwise)
-        if action == Action::Proxy {
-            let mut hello = Vec::with_capacity(2 + target_text.len());
-            hello.put_u16(target_text.len() as u16);
-            hello.extend_from_slice(target_text.as_bytes());
-            if stream.write_all(&hello).await.is_err() {
-                return;
-            }
-        }
-        let src = key.0;
-        let mut read_buf = vec![0u8; 65536];
-        loop {
-            tokio::select! {
-                maybe = to_relay.recv() => {
-                    let Some(dg) = maybe else { break };
-                    if action == Action::Proxy {
-                        let mut frame = Vec::with_capacity(2 + dg.len());
-                        frame.put_u16(dg.len() as u16);
-                        frame.extend_from_slice(&dg);
-                        if stream.write_all(&frame).await.is_err() {
-                            break;
+
+        match target {
+            RouteTarget::Direct => {
+                let real_dst = match &addr {
+                    crate::socks5::proto::Addr::SocketAddr(sa) => *sa,
+                    crate::socks5::proto::Addr::DomainName(h, p) => {
+                        let host = String::from_utf8_lossy(h);
+                        match router.direct.resolve(&host, *p).await {
+                            Ok(addrs) if !addrs.is_empty() => addrs[0],
+                            _ => return,
                         }
-                    } else {
-                        // DirectConnector gives a TcpStream; UDP-over-TCP
-                        // is not meaningful — direct UDP flows use the
-                        // marked UDP socket instead (rare; skip for now).
-                        let _ = (dg, &src);
                     }
-                }
-                read = stream.read(&mut read_buf) => {
-                    match read {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            let mut pending = &read_buf[..n];
-                            while pending.len() >= 2 {
-                                let len = u16::from_be_bytes([pending[0], pending[1]]) as usize;
-                                if pending.len() < 2 + len { break; }
-                                let dg = pending[2..2 + len].to_vec();
-                                if from_relay.try_send((src, dg)).is_err() {
-                                    break;
+                };
+                let bind: SocketAddr = match real_dst {
+                    SocketAddr::V4(_) => "0.0.0.0:0".parse().unwrap(),
+                    SocketAddr::V6(_) => "[::]:0".parse().unwrap(),
+                };
+                let Ok(sock) = crate::connector::udp_socket_marked(bind).await else {
+                    return;
+                };
+                let _ = sock.connect(real_dst).await;
+                let mut rbuf = vec![0u8; 65535];
+                loop {
+                    tokio::select! {
+                        maybe = to_relay.recv() => {
+                            let Some(dg) = maybe else { break };
+                            if sock.send(&dg).await.is_err() {
+                                break;
+                            }
+                        }
+                        res = sock.recv(&mut rbuf) => {
+                            match res {
+                                Ok(n) => {
+                                    if from_relay.try_send((src, rbuf[..n].to_vec())).is_err() {
+                                        break;
+                                    }
+                                    tx_wake.notify_one();
                                 }
-                                pending = &pending[2 + len..];
+                                Err(_) => break,
                             }
                         }
                     }
                 }
             }
+            RouteTarget::TailscaleBridge { udp_port, .. } if udp_port != 0 => {
+                let Ok(mut stream) =
+                    TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], udp_port))).await
+                else {
+                    return;
+                };
+                let dst_s = dst.to_string();
+                let mut hello = Vec::with_capacity(2 + dst_s.len());
+                hello.put_u16(dst_s.len() as u16);
+                hello.extend_from_slice(dst_s.as_bytes());
+                if stream.write_all(&hello).await.is_err() {
+                    return;
+                }
+                relay_framed_udp(stream, src, to_relay, from_relay, tx_wake).await;
+            }
+            RouteTarget::Tunnel | RouteTarget::TailscaleBridge { .. } => {
+                let mut stream = match pool
+                    .connect(decision.server.as_deref(), crate::udp::magic_addr(), None)
+                    .await
+                {
+                    Ok(s) => s,
+                    Err(e) => {
+                        debug!("tun udp {dst}: tunnel connect failed: {e}");
+                        return;
+                    }
+                };
+                let mut hello = Vec::with_capacity(2 + target_text.len());
+                hello.put_u16(target_text.len() as u16);
+                hello.extend_from_slice(target_text.as_bytes());
+                if stream.write_all(&hello).await.is_err() {
+                    return;
+                }
+                relay_framed_udp(stream, src, to_relay, from_relay, tx_wake).await;
+            }
         }
     });
 }
 
-/// Fake-token lookup + routing decision for an original destination.
-fn route_dst(
-    router: &TproxyRouter,
-    dst: SocketAddr,
-) -> (crate::socks5::proto::Addr, crate::routing::Decision) {
-    if let Some(domain) = router.fake_map.lookup(dst.ip()) {
-        let decision = router.routing.decide(Target::Domain(&domain));
-        (
-            crate::socks5::proto::Addr::DomainName(domain.into_bytes(), dst.port()),
-            decision,
-        )
-    } else {
-        let decision = router.routing.decide(Target::Ip(dst.ip()));
-        (crate::socks5::proto::Addr::SocketAddr(dst), decision)
+async fn relay_framed_udp<S>(
+    mut stream: S,
+    src: SocketAddr,
+    mut to_relay: mpsc::Receiver<Vec<u8>>,
+    from_relay: mpsc::Sender<(SocketAddr, Vec<u8>)>,
+    tx_wake: Arc<Notify>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut read_buf = vec![0u8; 65536];
+    let mut acc = Vec::new();
+    loop {
+        tokio::select! {
+            maybe = to_relay.recv() => {
+                let Some(dg) = maybe else { break };
+                if dg.len() > u16::MAX as usize {
+                    continue;
+                }
+                let mut frame = Vec::with_capacity(2 + dg.len());
+                frame.put_u16(dg.len() as u16);
+                frame.extend_from_slice(&dg);
+                if stream.write_all(&frame).await.is_err() {
+                    break;
+                }
+            }
+            read = stream.read(&mut read_buf) => {
+                match read {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        acc.extend_from_slice(&read_buf[..n]);
+                        let mut off = 0usize;
+                        while acc.len() - off >= 2 {
+                            let len = u16::from_be_bytes([acc[off], acc[off + 1]]) as usize;
+                            if acc.len() - off < 2 + len {
+                                break;
+                            }
+                            let dg = acc[off + 2..off + 2 + len].to_vec();
+                            off += 2 + len;
+                            if from_relay.try_send((src, dg)).is_err() {
+                                return;
+                            }
+                            tx_wake.notify_one();
+                        }
+                        if off > 0 {
+                            acc.drain(..off);
+                        }
+                    }
+                }
+            }
+        }
     }
+}
+
+fn suffix_matches(domain: &str, entry: &str) -> bool {
+    let entry = entry
+        .trim_start_matches("*.")
+        .trim_start_matches('.')
+        .to_ascii_lowercase();
+    if entry.is_empty() {
+        return false;
+    }
+    let d = domain.to_ascii_lowercase();
+    d == entry || d.ends_with(&format!(".{entry}"))
 }
 
 // ---------------------------------------------------------------- parsing
@@ -1031,26 +1670,13 @@ fn parse_ip(pkt: &[u8]) -> Option<(IpAddr, IpAddr, u8, usize)> {
     }
 }
 
-fn answer_dns_locally(fake_map: &Arc<dns::FakeIpMap>, query: &[u8]) -> Option<Vec<u8>> {
-    let q = dns::proto::parse_query(query)?;
-    match q.qtype {
-        dns::proto::QTYPE_A => {
-            let ip = fake_map.assign_v4(&q.domain);
-            Some(dns::proto::build_a_response(&q, ip))
-        }
-        dns::proto::QTYPE_AAAA => {
-            let ip = fake_map.assign_v6(&q.domain);
-            Some(dns::proto::build_aaaa_response(&q, ip))
-        }
-        _ => Some(dns::proto::build_empty_response(&q)),
-    }
-}
-
 /// Device name assigned by the kernel (Linux: as requested; macOS:
 /// `utunN`), recorded so `stop()` can tear down routes by name.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 static TUN_DEV: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 /// Remove routes (the device dies with the fd / process).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn stop(server_ips: &[Ipv4Addr]) {
     let dev = TUN_DEV
         .lock()
@@ -1058,4 +1684,186 @@ pub fn stop(server_ips: &[Ipv4Addr]) {
         .clone()
         .unwrap_or_else(|| TUN_NAME.to_string());
     routes::tun_teardown(&dev, server_ips);
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn stop(_server_ips: &[Ipv4Addr]) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tailscale_bridge_state_matches_ips_and_domains() {
+        let mut ts = TailscaleBridgeState {
+            magic_dns_suffix: Some("mytailnet.ts.net".into()),
+            ..Default::default()
+        };
+        ts.peer_hosts.insert("nas".into());
+        ts.extra_subnets = IpRanges::from_cidrs(&[("10.42.0.0".parse().unwrap(), 16)]);
+
+        assert!(ts.is_tailnet_ip("100.64.0.1".parse().unwrap()));
+        assert!(ts.is_tailnet_ip("100.127.255.254".parse().unwrap()));
+        assert!(!ts.is_tailnet_ip("100.128.0.1".parse().unwrap()));
+        assert!(ts.is_tailnet_ip("fd7a:115c:a1e0::1".parse().unwrap()));
+        assert!(ts.is_tailnet_ip("10.42.5.9".parse().unwrap()));
+        assert!(!ts.is_tailnet_ip("1.1.1.1".parse().unwrap()));
+
+        assert!(ts.is_tailnet_domain("box.ts.net"));
+        assert!(ts.is_tailnet_domain("nas.mytailnet.ts.net."));
+        assert!(ts.is_tailnet_domain("NAS"));
+        assert!(!ts.is_tailnet_domain("example.com"));
+    }
+
+    fn build_ipv4_udp(
+        src: Ipv4Addr,
+        sport: u16,
+        dst: Ipv4Addr,
+        dport: u16,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let udp_len = (8 + payload.len()) as u16;
+        let total_len = 20 + udp_len;
+        let mut pkt = vec![0u8; total_len as usize];
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&total_len.to_be_bytes());
+        pkt[8] = 64;
+        pkt[9] = 17;
+        pkt[12..16].copy_from_slice(&src.octets());
+        pkt[16..20].copy_from_slice(&dst.octets());
+        pkt[20..22].copy_from_slice(&sport.to_be_bytes());
+        pkt[22..24].copy_from_slice(&dport.to_be_bytes());
+        pkt[24..26].copy_from_slice(&udp_len.to_be_bytes());
+        pkt[28..].copy_from_slice(payload);
+        // IPv4 header checksum
+        let mut sum: u32 = 0;
+        for chunk in pkt[..20].chunks(2) {
+            sum += u16::from_be_bytes([chunk[0], chunk[1]]) as u32;
+        }
+        while sum >> 16 != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        let csum = !(sum as u16);
+        pkt[10..12].copy_from_slice(&csum.to_be_bytes());
+        pkt
+    }
+
+    #[tokio::test]
+    async fn serve_fd_answers_fakeip_and_tailscale_dns_and_shuts_down_cleanly() {
+        let mut fds = [0i32; 2];
+        assert_eq!(
+            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_DGRAM, 0, fds.as_mut_ptr()) },
+            0
+        );
+        let (peer_fd, tun_fd) = (fds[0], fds[1]);
+        unsafe {
+            libc::fcntl(peer_fd, libc::F_SETFL, libc::O_NONBLOCK);
+            libc::fcntl(tun_fd, libc::F_SETFL, libc::O_NONBLOCK);
+        }
+
+        // Mock Tailscale MagicDNS responder on loopback.
+        let ts_dns = TokioUdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let ts_dns_port = ts_dns.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 2048];
+            if let Ok((n, from)) = ts_dns.recv_from(&mut buf).await {
+                if let Some(q) = dns::proto::parse_query(&buf[..n]) {
+                    let resp = dns::proto::build_a_response(&q, Ipv4Addr::new(100, 64, 0, 42));
+                    let _ = ts_dns.send_to(&resp, from).await;
+                }
+            }
+        });
+
+        let ts_state = Arc::new(RwLock::new(TailscaleBridgeState {
+            dns_port: ts_dns_port,
+            magic_dns_suffix: Some("lab.ts.net".into()),
+            ..Default::default()
+        }));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let opts = TunServeOptions {
+            mtu: 1500,
+            tailscale: ts_state,
+            shutdown: Some(shutdown_rx),
+            ..Default::default()
+        };
+        let pool = crate::tunnel::ProxyPool::single(crate::tunnel::TunnelConnector::Kcp(
+            crate::kcp::connector::KcpConnector::new(
+                "127.0.0.1".into(),
+                1,
+                None,
+                vec![],
+                false,
+                None,
+            )
+            .unwrap(),
+        ));
+        let router = TproxyRouter {
+            fake_map: Arc::new(dns::FakeIpMap::new()),
+            routing: Arc::new(
+                crate::routing::RoutingEngine::from_config(&crate::config::RoutingSpec::default())
+                    .unwrap(),
+            ),
+            direct: crate::connector::DirectConnector::new(None),
+        };
+        let fake_map = router.fake_map.clone();
+        let task = tokio::spawn(serve_fd(tun_fd, opts, pool, router, 65536));
+
+        // 1. Send A query for example.com -> expect FakeIP (198.18.x.x).
+        let q1 = dns::resolve::build_probe_query("example.com", dns::proto::QTYPE_A);
+        let pkt1 = build_ipv4_udp(
+            Ipv4Addr::new(198, 18, 255, 254),
+            40001,
+            Ipv4Addr::new(198, 18, 255, 253),
+            53,
+            &q1,
+        );
+        assert!(unsafe { libc::write(peer_fd, pkt1.as_ptr() as *const _, pkt1.len()) } > 0);
+
+        let mut rbuf = vec![0u8; 4096];
+        let mut got_fake = false;
+        let mut got_ts = false;
+        // 2. Send A query for box.lab.ts.net -> expect REAL Tailscale IP (100.64.0.42).
+        let q2 = dns::resolve::build_probe_query("box.lab.ts.net", dns::proto::QTYPE_A);
+        let pkt2 = build_ipv4_udp(
+            Ipv4Addr::new(198, 18, 255, 254),
+            40002,
+            Ipv4Addr::new(198, 18, 255, 253),
+            53,
+            &q2,
+        );
+        assert!(unsafe { libc::write(peer_fd, pkt2.as_ptr() as *const _, pkt2.len()) } > 0);
+
+        for _ in 0..100 {
+            let n = unsafe { libc::read(peer_fd, rbuf.as_mut_ptr() as *mut _, rbuf.len()) };
+            if n > 28 {
+                let (recs, _) = dns::resolve::collect_answers(&rbuf[28..n as usize]);
+                for r in recs {
+                    if r.addr.ip() == IpAddr::V4(Ipv4Addr::new(100, 64, 0, 42)) {
+                        got_ts = true;
+                    } else if dns::FakeIpMap::is_fake_v4(r.addr.ip()) {
+                        got_fake = true;
+                        assert_eq!(fake_map.lookup(r.addr.ip()).as_deref(), Some("example.com"));
+                    }
+                }
+                if got_fake && got_ts {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(got_fake, "expected FakeIP answer for example.com");
+        assert!(got_ts, "expected real Tailscale DNS answer 100.64.0.42");
+
+        // Graceful shutdown without killing the process.
+        let _ = shutdown_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        unsafe {
+            libc::close(peer_fd);
+            libc::close(tun_fd);
+        }
+    }
 }

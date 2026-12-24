@@ -49,6 +49,9 @@ rustls-pki-types = "1"
 smoltcp = { version = "0.14", default-features = false, features = ["std", "proto-ipv4", "proto-ipv6", "medium-ip", "socket-tcp", "socket-udp"], optional = true }
 base64 = "0.22"
 webpki-roots = "0.26"
+serde_json = "1"
+flate2 = "1"
+qrcode = { version = "0.14", default-features = false }
 
 
 [features]

@@ -20,6 +20,10 @@ use std::{
 
 /// Fake IPv4 pool: 198.18.0.0/15 (131070 usable hosts).
 pub const FAKE_V4_RANGE: (u32, u32) = (0xC612_0000, 0xC613_FFFF); // 198.18.0.0 ..= 198.19.255.255
+/// Reserved addresses inside 198.18.0.0/15 that must never be handed out
+/// as fake-IP tokens (TUN interface address + Android VPN DNS address).
+const RESERVED_V4: [u32; 2] = [0xC612_FFFD, 0xC612_FFFE]; // 198.18.255.253, 198.18.255.254
+
 /// Fake IPv6 pool: fc00::/18 (effectively inexhaustible).
 pub const FAKE_V6_BASE: u128 = 0xfc00 << 112;
 pub const FAKE_V6_PREFIX: u8 = 112; // fc00::/112 slice is plenty (65k tokens)
@@ -105,6 +109,9 @@ impl FakeIpMap {
             } else {
                 n + 1
             };
+            if RESERVED_V4.contains(&n) {
+                continue;
+            }
             if !inner
                 .ip_to_domain
                 .contains_key(&IpAddr::V4(Ipv4Addr::from(n)))
@@ -223,6 +230,11 @@ impl FakeIpMap {
             // Only OUR token ranges make sense to restore.
             if !Self::is_fake(ip) {
                 continue;
+            }
+            if let IpAddr::V4(v4) = ip {
+                if RESERVED_V4.contains(&u32::from(v4)) {
+                    continue;
+                }
             }
             if inner.ip_to_domain.contains_key(&ip) || inner.domain_to_ip.contains_key(domain) {
                 continue;

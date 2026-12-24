@@ -1,0 +1,416 @@
+package main
+
+/*
+#include <stdlib.h>
+*/
+import "C"
+
+import (
+	"context"
+	"encoding/json"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+	"unsafe"
+
+	"tailscale.com/ipn"
+	"tailscale.com/ipn/ipnstate"
+	"tailscale.com/tailcfg"
+	"tailscale.com/tsnet"
+)
+
+type startResp struct {
+	Ok        bool   `json:"ok"`
+	SocksPort int    `json:"socksPort"`
+	UdpPort   int    `json:"udpPort"`
+	DnsPort   int    `json:"dnsPort"`
+	Error     string `json:"error,omitempty"`
+}
+
+type peerDTO struct {
+	ID       string   `json:"id"`
+	HostName string   `json:"hostName"`
+	DNSName  string   `json:"dnsName"`
+	IPs      []string `json:"ips"`
+	Online   bool     `json:"online"`
+	OS       string   `json:"os"`
+	Subnets  []string `json:"subnets"`
+	RxBytes  int64    `json:"rxBytes"`
+	TxBytes  int64    `json:"txBytes"`
+}
+
+type statusDTO struct {
+	BackendState    string    `json:"backendState"`
+	Running         bool      `json:"running"`
+	AuthURL         string    `json:"authUrl"`
+	SelfHostName    string    `json:"selfHostName"`
+	SelfDNSName     string    `json:"selfDnsName"`
+	SelfIPs         []string  `json:"selfIps"`
+	MagicDNSSuffix  string    `json:"magicDnsSuffix"`
+	TailnetName     string    `json:"tailnetName"`
+	AcceptedSubnets []string  `json:"acceptedSubnets"`
+	Peers           []peerDTO `json:"peers"`
+	SocksPort       int       `json:"socksPort"`
+	UdpPort         int       `json:"udpPort"`
+	DnsPort         int       `json:"dnsPort"`
+	Error           string    `json:"error,omitempty"`
+}
+
+type pingResp struct {
+	Ok        bool   `json:"ok"`
+	LatencyMs int64  `json:"latencyMs"`
+	PeerRelay string `json:"peerRelay"`
+	Error     string `json:"error,omitempty"`
+}
+
+var (
+	tsMu          sync.Mutex
+	activeSrv     *tsnet.Server
+	activeState   string
+	closeSocks    func()
+	closeUdp      func()
+	closeDns      func()
+	socksPort     int
+	udpPort       int
+	dnsPort       int
+	lastErr       string
+	lastStatus    *ipnstate.Status
+	watchCancel   context.CancelFunc
+	acceptSubnets bool
+)
+
+func toCJSON(v any) *C.char {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return C.CString(`{"ok":false,"error":"marshal error"}`)
+	}
+	return C.CString(string(b))
+}
+
+func stopLocked() {
+	if watchCancel != nil {
+		watchCancel()
+		watchCancel = nil
+	}
+	if closeSocks != nil {
+		closeSocks()
+		closeSocks = nil
+	}
+	if closeUdp != nil {
+		closeUdp()
+		closeUdp = nil
+	}
+	if closeDns != nil {
+		closeDns()
+		closeDns = nil
+	}
+	socksPort, udpPort, dnsPort = 0, 0, 0
+	if activeSrv != nil {
+		_ = activeSrv.Close()
+		activeSrv = nil
+	}
+	lastStatus = nil
+}
+
+//export tsnet_start
+func tsnet_start(
+	stateDirC *C.char,
+	cacheDirC *C.char,
+	hostnameC *C.char,
+	authKeyC *C.char,
+	controlURLC *C.char,
+	acceptSubnetsC C.int,
+) *C.char {
+	stateDir := C.GoString(stateDirC)
+	cacheDir := C.GoString(cacheDirC)
+	hostname := strings.TrimSpace(C.GoString(hostnameC))
+	authKey := strings.TrimSpace(C.GoString(authKeyC))
+	controlURL := strings.TrimSpace(C.GoString(controlURLC))
+	wantSubnets := acceptSubnetsC != 0
+
+	tsMu.Lock()
+	defer tsMu.Unlock()
+	stopLocked()
+
+	_ = os.MkdirAll(stateDir, 0o700)
+	_ = os.MkdirAll(cacheDir, 0o700)
+	_ = os.Setenv("HOME", stateDir)
+	_ = os.Setenv("TMPDIR", cacheDir)
+	_ = os.Setenv("XDG_CACHE_HOME", cacheDir)
+	_ = os.Setenv("TS_NO_LOGS_NO_SUPPORT", "true")
+
+	if hostname == "" {
+		hostname = "magicalane-android"
+	}
+	srv := &tsnet.Server{
+		Dir:        stateDir,
+		Hostname:   hostname,
+		AuthKey:    authKey,
+		ControlURL: controlURL,
+		Logf:       func(format string, args ...any) {},
+		UserLogf:   func(format string, args ...any) {},
+	}
+	activeSrv = srv
+	activeState = stateDir
+	lastErr = ""
+	acceptSubnets = wantSubnets
+
+	sp, cs, err := startSocks5Server(srv.Dial)
+	if err != nil {
+		stopLocked()
+		return toCJSON(startResp{Ok: false, Error: "socks5: " + err.Error()})
+	}
+	up, cu, err := startFramedUdpServer(srv.Dial)
+	if err != nil {
+		cs()
+		stopLocked()
+		return toCJSON(startResp{Ok: false, Error: "udp bridge: " + err.Error()})
+	}
+	dp, cd, err := startMagicDnsServer(func() *ipnstate.Status {
+		tsMu.Lock()
+		defer tsMu.Unlock()
+		return lastStatus
+	}, srv.Dial)
+	if err != nil {
+		cs()
+		cu()
+		stopLocked()
+		return toCJSON(startResp{Ok: false, Error: "dns: " + err.Error()})
+	}
+
+	socksPort, udpPort, dnsPort = sp, up, dp
+	closeSocks, closeUdp, closeDns = cs, cu, cd
+
+	ctx, cancel := context.WithCancel(context.Background())
+	watchCancel = cancel
+
+	go func(s *tsnet.Server, sub bool) {
+		if err := s.Start(); err != nil {
+			tsMu.Lock()
+			if activeSrv == s {
+				lastErr = err.Error()
+			}
+			tsMu.Unlock()
+			return
+		}
+		lc, err := s.LocalClient()
+		if err != nil {
+			tsMu.Lock()
+			if activeSrv == s {
+				lastErr = err.Error()
+			}
+			tsMu.Unlock()
+			return
+		}
+		// Apply AcceptRoutes preference.
+		_, _ = lc.EditPrefs(ctx, &ipn.MaskedPrefs{
+			Prefs: ipn.Prefs{
+				RouteAll: sub,
+			},
+			RouteAllSet: true,
+		})
+		// Trigger interactive login if needed (AuthKey handles unattended login).
+		loginTriggered := false
+		ticker := time.NewTicker(1 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				st, err := lc.Status(ctx)
+				if err != nil {
+					continue
+				}
+				if st.BackendState == "NeedsLogin" && st.AuthURL == "" && s.AuthKey == "" && !loginTriggered {
+					loginTriggered = true
+					_ = lc.StartLoginInteractive(ctx)
+				}
+				tsMu.Lock()
+				if activeSrv == s {
+					lastStatus = st
+					if st.BackendState == "Running" {
+						lastErr = ""
+					}
+				}
+				tsMu.Unlock()
+			}
+		}
+	}(srv, wantSubnets)
+
+	return toCJSON(startResp{
+		Ok:        true,
+		SocksPort: sp,
+		UdpPort:   up,
+		DnsPort:   dp,
+	})
+}
+
+//export tsnet_stop
+func tsnet_stop() C.int {
+	tsMu.Lock()
+	defer tsMu.Unlock()
+	stopLocked()
+	return 1
+}
+
+//export tsnet_logout
+func tsnet_logout() C.int {
+	tsMu.Lock()
+	srv := activeSrv
+	dir := activeState
+	tsMu.Unlock()
+	if srv != nil {
+		if lc, err := srv.LocalClient(); err == nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = lc.Logout(ctx)
+			cancel()
+		}
+	}
+	tsMu.Lock()
+	stopLocked()
+	tsMu.Unlock()
+	if dir != "" {
+		_ = os.Remove(filepath.Join(dir, "tailscaled.state"))
+	}
+	return 1
+}
+
+//export tsnet_status_json
+func tsnet_status_json() *C.char {
+	tsMu.Lock()
+	srv := activeSrv
+	st := lastStatus
+	sp, up, dp := socksPort, udpPort, dnsPort
+	errStr := lastErr
+	tsMu.Unlock()
+
+	if srv == nil {
+		return toCJSON(statusDTO{BackendState: "Stopped", Error: errStr})
+	}
+	if st == nil {
+		if lc, err := srv.LocalClient(); err == nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+			if fresh, err := lc.Status(ctx); err == nil {
+				st = fresh
+			}
+			cancel()
+		}
+	}
+	if st == nil {
+		return toCJSON(statusDTO{
+			BackendState: "Starting",
+			SocksPort:    sp,
+			UdpPort:      up,
+			DnsPort:      dp,
+			Error:        errStr,
+		})
+	}
+
+	dto := statusDTO{
+		BackendState:    st.BackendState,
+		Running:         st.BackendState == "Running",
+		AuthURL:         st.AuthURL,
+		SelfIPs:         []string{},
+		MagicDNSSuffix:  st.MagicDNSSuffix,
+		AcceptedSubnets: []string{},
+		Peers:           []peerDTO{},
+		SocksPort:       sp,
+		UdpPort:         up,
+		DnsPort:         dp,
+		Error:           errStr,
+	}
+	if st.CurrentTailnet != nil {
+		dto.TailnetName = st.CurrentTailnet.Name
+	}
+	if st.Self != nil {
+		dto.SelfHostName = st.Self.HostName
+		dto.SelfDNSName = strings.TrimSuffix(st.Self.DNSName, ".")
+		for _, ip := range st.Self.TailscaleIPs {
+			dto.SelfIPs = append(dto.SelfIPs, ip.String())
+		}
+	}
+	seenSub := map[string]bool{}
+	for _, p := range st.Peer {
+		if p == nil {
+			continue
+		}
+		pd := peerDTO{
+			ID:       string(p.ID),
+			HostName: p.HostName,
+			DNSName:  strings.TrimSuffix(p.DNSName, "."),
+			IPs:      []string{},
+			Online:   p.Online,
+			OS:       p.OS,
+			Subnets:  []string{},
+			RxBytes:  p.RxBytes,
+			TxBytes:  p.TxBytes,
+		}
+		for _, ip := range p.TailscaleIPs {
+			pd.IPs = append(pd.IPs, ip.String())
+		}
+		if p.PrimaryRoutes != nil {
+			for i := 0; i < p.PrimaryRoutes.Len(); i++ {
+				cidr := p.PrimaryRoutes.At(i).String()
+				pd.Subnets = append(pd.Subnets, cidr)
+				if !seenSub[cidr] {
+					seenSub[cidr] = true
+					dto.AcceptedSubnets = append(dto.AcceptedSubnets, cidr)
+				}
+			}
+		}
+		dto.Peers = append(dto.Peers, pd)
+	}
+	return toCJSON(dto)
+}
+
+//export tsnet_update_interfaces
+func tsnet_update_interfaces(rawJSON *C.char) {
+	UpdateInterfacesJSON(C.GoString(rawJSON))
+}
+
+//export tsnet_ping_peer
+func tsnet_ping_peer(ipC *C.char) *C.char {
+	ipStr := strings.TrimSpace(C.GoString(ipC))
+	addr, err := netip.ParseAddr(ipStr)
+	if err != nil {
+		return toCJSON(pingResp{Ok: false, Error: "invalid IP: " + err.Error()})
+	}
+	tsMu.Lock()
+	srv := activeSrv
+	tsMu.Unlock()
+	if srv == nil {
+		return toCJSON(pingResp{Ok: false, Error: "Tailscale is stopped"})
+	}
+	lc, err := srv.LocalClient()
+	if err != nil {
+		return toCJSON(pingResp{Ok: false, Error: err.Error()})
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	res, err := lc.Ping(ctx, addr, tailcfg.PingDisco)
+	if err != nil {
+		return toCJSON(pingResp{Ok: false, Error: err.Error()})
+	}
+	if res.Err != "" {
+		return toCJSON(pingResp{Ok: false, Error: res.Err})
+	}
+	ms := int64(res.LatencySeconds * 1000.0)
+	relay := res.Endpoint
+	if relay == "" && res.DERPRegionCode != "" {
+		relay = "DERP:" + res.DERPRegionCode
+	}
+	return toCJSON(pingResp{Ok: true, LatencyMs: ms, PeerRelay: relay})
+}
+
+//export tsnet_free_string
+func tsnet_free_string(p *C.char) {
+	if p != nil {
+		C.free(unsafe.Pointer(p))
+	}
+}
+
+func main() {}

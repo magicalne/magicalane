@@ -407,6 +407,10 @@ impl QuicConnector {
     pub fn new(quic_client: quic::client::ClientActorHndler) -> Self {
         Self { quic_client }
     }
+
+    pub async fn reset_connection(&self) {
+        self.quic_client.reset_connection().await;
+    }
 }
 
 impl Connector for QuicConnector {

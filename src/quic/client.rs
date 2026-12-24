@@ -6,7 +6,6 @@ use std::{
 };
 
 use log::trace;
-use rustls_pki_types::CertificateDer;
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::sync::Mutex;
 
@@ -68,13 +67,19 @@ impl ClientActorHndler {
         passwd: Vec<u8>,
         tuning: Option<QuicTuning>,
     ) -> Result<Self> {
-        let mut roots = rustls::RootCertStore::empty();
-        if let Some(path) = &cert_path {
-            let certs: Vec<CertificateDer> = crate::load_private_cert(path)?;
-            for cert in certs {
-                roots.add(cert)?;
-            }
-        }
+        Self::new_with_opts(server_name, port, cert_path, None, None, passwd, tuning).await
+    }
+
+    pub async fn new_with_opts(
+        server_name: String,
+        port: u16,
+        cert_path: Option<PathBuf>,
+        ca_pem: Option<String>,
+        pinned_ip: Option<IpAddr>,
+        passwd: Vec<u8>,
+        tuning: Option<QuicTuning>,
+    ) -> Result<Self> {
+        let roots = crate::build_root_store(cert_path.as_deref(), ca_pem.as_deref())?;
         let mut tls_config = rustls::ClientConfig::builder()
             .with_root_certificates(roots)
             .with_no_client_auth();
@@ -84,10 +89,13 @@ impl ClientActorHndler {
         ));
         quinn_config.transport_config(transport_config(tuning.as_ref()));
 
-        let remote_addr = (server_name.as_str(), port)
-            .to_socket_addrs()?
-            .next()
-            .ok_or(Error::UnknownRemoteHost)?;
+        let remote_addr = match pinned_ip {
+            Some(ip) => SocketAddr::new(ip, port),
+            None => (server_name.as_str(), port)
+                .to_socket_addrs()?
+                .next()
+                .ok_or(Error::UnknownRemoteHost)?,
+        };
         trace!(
             "Connect remote: {:?}, server name: {:?}",
             &remote_addr, &server_name
@@ -116,6 +124,15 @@ impl ClientActorHndler {
                 conn: Mutex::new(None),
             }),
         })
+    }
+
+    /// Drop any cached QUIC connection (e.g. on Wi-Fi <-> cellular handover)
+    /// so the next relay opens immediately on the new network path.
+    pub async fn reset_connection(&self) {
+        let mut guard = self.inner.conn.lock().await;
+        if let Some(conn) = guard.take() {
+            conn.close(0u32.into(), b"network changed");
+        }
     }
 
     /// Open a new relay stream to `addr`, (re)connecting and authenticating as needed.

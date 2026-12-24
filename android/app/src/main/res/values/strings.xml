@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Magicalane</string>
+    <string name="vpn_notification_channel">VPN Connection</string>
+    <string name="vpn_notification_channel_desc">Shows live tunnel status, throughput, and quick disconnect.</string>
+    <string name="sync_notification_channel">Config Sync</string>
+    <string name="sync_notification_channel_desc">Background profile subscription refresh notifications.</string>
+</resources>

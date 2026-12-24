@@ -61,3 +61,109 @@ jobs:
           asset_name: ${{ matrix.asset }}.sha256
           tag: ${{ github.ref }}
           overwrite: true
+
+  build-android:
+    name: magicalane-android.apk
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Android SDK & NDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0 ndk;27.2.12479018'
+
+      - name: Set up Rust (Android targets)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: android/rust
+          key: android-rust
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: android/tailscale/go.mod
+          cache-dependency-path: android/tailscale/go.sum
+
+      - name: Build native JNI libraries (Rust + Tailscale tsnet)
+        env:
+          GOTOOLCHAIN: auto
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_SDK_ROOT/ndk/27.2.12479018"
+          ./android/scripts/build-native.sh --abis arm64-v8a,armeabi-v7a,x86_64
+
+      - name: Prepare signing keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          KS="$RUNNER_TEMP/magicalane-release.jks"
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "Using repository release keystore secret"
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$KS"
+            echo "MAGICALANE_KEYSTORE_PATH=$KS" >> "$GITHUB_ENV"
+            echo "MAGICALANE_KEYSTORE_PASSWORD=$ANDROID_KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "MAGICALANE_KEY_ALIAS=$ANDROID_KEY_ALIAS" >> "$GITHUB_ENV"
+            echo "MAGICALANE_KEY_PASSWORD=$ANDROID_KEY_PASSWORD" >> "$GITHUB_ENV"
+          else
+            echo "No keystore secret set; generating fallback release keystore so APK is directly installable"
+            PW="magicalane-release-$(head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+            keytool -genkeypair -v -keystore "$KS" -storepass "$PW" -keypass "$PW" \
+              -alias magicalane -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Magicalane,O=Magicalane,C=US"
+            echo "MAGICALANE_KEYSTORE_PATH=$KS" >> "$GITHUB_ENV"
+            echo "MAGICALANE_KEYSTORE_PASSWORD=$PW" >> "$GITHUB_ENV"
+            echo "MAGICALANE_KEY_ALIAS=magicalane" >> "$GITHUB_ENV"
+            echo "MAGICALANE_KEY_PASSWORD=$PW" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build signed universal APK
+        run: |
+          TAG="${GITHUB_REF#refs/tags/}"
+          VER="${TAG#v}"
+          # Derive monotonic versionCode from semver (major*10000 + minor*100 + patch)
+          IFS='.' read -r MAJ MIN PAT <<< "${VER%%-*}"
+          VCODE=$(( 10#${MAJ:-0} * 10000 + 10#${MIN:-0} * 100 + 10#${PAT:-0} ))
+          if [ "$VCODE" -lt 1 ]; then VCODE=1; fi
+          cd android
+          ./gradlew :app:testDebugUnitTest :app:assembleRelease -PversionName="$VER" -PversionCode="$VCODE" --no-daemon
+
+      - name: Verify signature & package APK
+        run: |
+          APK="android/app/build/outputs/apk/release/app-release.apk"
+          OUT="android/app/build/outputs/apk/release/magicalane-android.apk"
+          cp "$APK" "$OUT"
+          "$ANDROID_SDK_ROOT/build-tools/35.0.0/apksigner" verify --verbose "$OUT"
+          unzip -l "$OUT" | grep -E 'lib/(arm64-v8a|armeabi-v7a|x86_64)/(libmagicalane_android|libtsnet)\.so'
+          cd "$(dirname "$OUT")"
+          sha256sum magicalane-android.apk > magicalane-android.apk.sha256
+
+      - name: Upload Android APK
+        uses: svenstaro/upload-release-action@v2
+        with:
+          repo_token: ${{ secrets.GITHUB_TOKEN }}
+          file: android/app/build/outputs/apk/release/magicalane-android.apk
+          asset_name: magicalane-android.apk
+          tag: ${{ github.ref }}
+          overwrite: true
+
+      - name: Upload Android APK checksum
+        uses: svenstaro/upload-release-action@v2
+        with:
+          repo_token: ${{ secrets.GITHUB_TOKEN }}
+          file: android/app/build/outputs/apk/release/magicalane-android.apk.sha256
+          asset_name: magicalane-android.apk.sha256
+          tag: ${{ github.ref }}
+          overwrite: true

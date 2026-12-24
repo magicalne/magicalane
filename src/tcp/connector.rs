@@ -17,7 +17,7 @@ use tokio::{
     net::TcpStream,
 };
 
-use crate::{connector::Connector, error::Result, load_private_cert, socks5::proto::Addr};
+use crate::{build_root_store, connector::Connector, error::Result, socks5::proto::Addr};
 
 use super::ALPN_TCP;
 
@@ -90,22 +90,34 @@ impl TcpConnector {
         passwd: Vec<u8>,
         tls: bool,
     ) -> Result<Self> {
+        Self::new_with_opts(host, port, cert_path, None, None, passwd, tls)
+    }
+
+    pub fn new_with_opts(
+        host: &str,
+        port: u16,
+        cert_path: Option<PathBuf>,
+        ca_pem: Option<String>,
+        pinned_ip: Option<std::net::IpAddr>,
+        passwd: Vec<u8>,
+        tls: bool,
+    ) -> Result<Self> {
         use std::net::ToSocketAddrs;
-        let mut addrs: Vec<SocketAddr> = (host, port).to_socket_addrs()?.collect();
-        // Prefer v4 first for determinism with the resolved server_ip
-        // exceptions (quinn resolves v6-first; both families are exempted
-        // anyway, but keep the primary consistent).
-        addrs.sort_by_key(|a| !a.is_ipv4());
-        let remote = *addrs
-            .first()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no address"))?;
-        let tls_connector = if tls {
-            let mut roots = rustls::RootCertStore::empty();
-            if let Some(path) = &cert_path {
-                for cert in load_private_cert(path)? {
-                    roots.add(cert)?;
-                }
+        let remote = match pinned_ip {
+            Some(ip) => SocketAddr::new(ip, port),
+            None => {
+                let mut addrs: Vec<SocketAddr> = (host, port).to_socket_addrs()?.collect();
+                // Prefer v4 first for determinism with the resolved server_ip
+                // exceptions (quinn resolves v6-first; both families are exempted
+                // anyway, but keep the primary consistent).
+                addrs.sort_by_key(|a| !a.is_ipv4());
+                *addrs
+                    .first()
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no address"))?
             }
+        };
+        let tls_connector = if tls {
+            let roots = build_root_store(cert_path.as_deref(), ca_pem.as_deref())?;
             let mut cfg = rustls::ClientConfig::builder()
                 .with_root_certificates(roots)
                 .with_no_client_auth();

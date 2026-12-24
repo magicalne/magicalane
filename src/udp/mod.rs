@@ -117,9 +117,9 @@ pub fn local_nets() -> io::Result<(Vec<IpAddr>, Vec<Ipv4Addr>)> {
                         // p2p dst), while macOS/BSD libc expose
                         // `ifa_dstaddr` directly. Same IFF_BROADCAST
                         // guard applies on both.
-                        #[cfg(target_os = "linux")]
+                        #[cfg(any(target_os = "linux", target_os = "android"))]
                         let broad_or_dst: *mut libc::sockaddr = ifa.ifa_ifu;
-                        #[cfg(not(target_os = "linux"))]
+                        #[cfg(not(any(target_os = "linux", target_os = "android")))]
                         let broad_or_dst: *mut libc::sockaddr = ifa.ifa_dstaddr;
                         let broad = if !broad_or_dst.is_null()
                             && ifa.ifa_flags as u32 & (libc::IFF_BROADCAST as u32) != 0
@@ -232,7 +232,7 @@ fn recvmsg_origdst(
     let mut name: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
     let mut hdr: libc::msghdr = unsafe { std::mem::zeroed() };
     hdr.msg_name = &mut name as *mut _ as *mut libc::c_void;
-    hdr.msg_namelen = std::mem::size_of::<libc::sockaddr_storage>() as u32;
+    hdr.msg_namelen = std::mem::size_of::<libc::sockaddr_storage>() as _;
     hdr.msg_iov = &mut iov;
     hdr.msg_iovlen = 1;
     hdr.msg_control = cmsg_space.as_mut_ptr() as *mut libc::c_void;

@@ -1,0 +1,4 @@
+-keep class com.magicalane.android.core.NativeCore { *; }
+-keep class com.magicalane.android.tailscale.TailscaleBridge { *; }
+-keepattributes *Annotation*
+-keep class kotlinx.serialization.** { *; }

@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Deep midnight-indigo gradient canvas -->
+    <path android:pathData="M0,0h108v108h-108z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="12"
+                android:startY="6"
+                android:endX="96"
+                android:endY="102"
+                android:type="linear">
+                <item android:offset="0.0" android:color="#FF090D24" />
+                <item android:offset="0.52" android:color="#FF141A42" />
+                <item android:offset="1.0" android:color="#FF241B52" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Soft ambient portal aura (contained cleanly inside the icon) -->
+    <path android:pathData="M54,54m-32,0a32,32 0,1 1,64 0a32,32 0,1 1,-64 0">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:centerX="54"
+                android:centerY="50"
+                android:gradientRadius="32"
+                android:type="radial">
+                <item android:offset="0.0" android:color="#4822D3EE" />
+                <item android:offset="0.6" android:color="#1A6366F1" />
+                <item android:offset="1.0" android:color="#00090D24" />
+            </gradient>
+        </aapt:attr>
+    </path>
+</vector>

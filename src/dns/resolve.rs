@@ -20,9 +20,19 @@ use std::{
     collections::HashMap,
     io,
     net::{IpAddr, SocketAddr},
-    sync::Mutex,
+    sync::{Mutex, RwLock},
     time::{Duration, Instant},
 };
+
+/// Global fallback nameservers supplied by mobile platforms (e.g. Android,
+/// which has no `/etc/resolv.conf`).
+static FALLBACK_NAMESERVERS: RwLock<Vec<SocketAddr>> = RwLock::new(Vec::new());
+
+/// Update the process-wide fallback DNS nameserver list (used when
+/// `/etc/resolv.conf` is absent or empty, e.g. on Android).
+pub fn set_fallback_nameservers(addrs: Vec<SocketAddr>) {
+    *FALLBACK_NAMESERVERS.write().unwrap() = addrs;
+}
 
 use log::{debug, warn};
 
@@ -206,7 +216,8 @@ pub fn search_domains() -> Vec<String> {
     out
 }
 
-/// ALL nameservers from /etc/resolv.conf (not just the first).
+/// ALL nameservers from /etc/resolv.conf (not just the first), falling
+/// back to platform-supplied nameservers (Android) or public resolvers.
 pub fn nameservers() -> Vec<SocketAddr> {
     let mut out = Vec::new();
     if let Ok(text) = std::fs::read_to_string("/etc/resolv.conf") {
@@ -219,7 +230,20 @@ pub fn nameservers() -> Vec<SocketAddr> {
         }
     }
     if out.is_empty() {
-        out.push("127.0.0.1:53".parse().unwrap());
+        let fb = FALLBACK_NAMESERVERS.read().unwrap().clone();
+        if !fb.is_empty() {
+            return fb;
+        }
+        #[cfg(target_os = "android")]
+        {
+            out.push("223.5.5.5:53".parse().unwrap());
+            out.push("1.1.1.1:53".parse().unwrap());
+            out.push("8.8.8.8:53".parse().unwrap());
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            out.push("127.0.0.1:53".parse().unwrap());
+        }
     }
     out
 }
@@ -283,7 +307,7 @@ struct CacheInner {
 
 /// Layered resolver: cache -> hosts -> racing upstreams -> system.
 pub struct Resolver {
-    upstreams: Vec<SocketAddr>,
+    upstreams: RwLock<Vec<SocketAddr>>,
     cache: Mutex<CacheInner>,
     cap: usize,
 }
@@ -291,7 +315,7 @@ pub struct Resolver {
 impl Resolver {
     pub fn new(upstreams: Vec<SocketAddr>, cache_cap: Option<usize>) -> Self {
         Self {
-            upstreams,
+            upstreams: RwLock::new(upstreams),
             cache: Mutex::new(CacheInner::default()),
             cap: cache_cap.unwrap_or(DEFAULT_CACHE_CAP),
         }
@@ -302,8 +326,16 @@ impl Resolver {
         Self::new(list.unwrap_or_else(nameservers), None)
     }
 
-    pub fn upstreams(&self) -> &[SocketAddr] {
-        &self.upstreams
+    pub fn upstreams(&self) -> Vec<SocketAddr> {
+        self.upstreams.read().unwrap().clone()
+    }
+
+    /// Replace the upstream resolver list dynamically (e.g. on Android
+    /// network handover). Clears the answer cache so stale carrier/Wi-Fi
+    /// CDN answers are not reused.
+    pub fn set_upstreams(&self, upstreams: Vec<SocketAddr>) {
+        *self.upstreams.write().unwrap() = upstreams;
+        self.cache.lock().unwrap().map.clear();
     }
 
     /// Resolve `host` to addresses (port stamped in), layered.
@@ -380,11 +412,12 @@ impl Resolver {
 
     /// Race ALL upstreams on one candidate name; first success wins.
     async fn race_upstreams(&self, host: &str) -> io::Result<(Vec<AnswerRecord>, Option<u32>)> {
-        if self.upstreams.is_empty() {
+        let upstreams = self.upstreams();
+        if upstreams.is_empty() {
             return Err(io::Error::new(io::ErrorKind::NotFound, "no upstreams"));
         }
-        let mut tasks = Vec::with_capacity(self.upstreams.len());
-        for up in &self.upstreams {
+        let mut tasks = Vec::with_capacity(upstreams.len());
+        for up in &upstreams {
             let (up, host) = (*up, host.to_string());
             tasks.push(tokio::spawn(async move { probe_upstream(up, &host).await }));
         }

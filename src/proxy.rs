@@ -26,11 +26,27 @@ const LOG_BURST_PER_WINDOW: u32 = 4;
 
 static ACTIVE_RELAYS: AtomicUsize = AtomicUsize::new(0);
 static HALF_CLOSE_TEARDOWNS: AtomicU64 = AtomicU64::new(0);
+static TX_BYTES: AtomicU64 = AtomicU64::new(0);
+static RX_BYTES: AtomicU64 = AtomicU64::new(0);
 static LOG_LIMITER: StdMutex<Option<TeardownLogLimiter>> = StdMutex::new(None);
 
 /// Number of `Proxy` instances currently alive in this process.
 pub fn active_relays() -> usize {
     ACTIVE_RELAYS.load(Ordering::Relaxed)
+}
+
+/// Cumulative `(tx_bytes, rx_bytes)` forwarded across all `Proxy` relays.
+pub fn traffic_counters() -> (u64, u64) {
+    (
+        TX_BYTES.load(Ordering::Relaxed),
+        RX_BYTES.load(Ordering::Relaxed),
+    )
+}
+
+/// Reset cumulative `(tx_bytes, rx_bytes)` counters (e.g. on VPN session start).
+pub fn reset_traffic_counters() {
+    TX_BYTES.store(0, Ordering::Relaxed);
+    RX_BYTES.store(0, Ordering::Relaxed);
 }
 
 /// Cumulative count of half-closed relays torn down after their remaining
@@ -427,6 +443,11 @@ where
             trace!("{} wrote {}B", self.direction, n);
             if n == 0 {
                 return Err(Error::new(ConnectionAborted, "Connection closed."));
+            }
+            if self.direction == "src->dst" {
+                TX_BYTES.fetch_add(n as u64, Ordering::Relaxed);
+            } else {
+                RX_BYTES.fetch_add(n as u64, Ordering::Relaxed);
             }
             sz += n;
         }

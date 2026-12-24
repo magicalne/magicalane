@@ -1,0 +1,59 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Subtle inner portal ring (fits comfortably inside 66dp safe zone) -->
+    <path
+        android:pathData="M54,28 A26,26 0 1,1 53.99,28 Z"
+        android:strokeWidth="1.4"
+        android:strokeColor="#3A38BDF8"
+        android:fillColor="#00000000" />
+
+    <!-- Left glowing tunnel lane ascending into center chevron valley ("M" left ribbon) -->
+    <path
+        android:pathData="M34,70 L34,42 C34,37.8 39.2,35.6 42.3,38.7 L54,50.8 L54,61.6 L41.5,48.5 L41.5,70 C41.5,72.1 39.8,73.8 37.75,73.8 C35.7,73.8 34,72.1 34,70 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="34"
+                android:startY="72"
+                android:endX="54"
+                android:endY="37"
+                android:type="linear">
+                <item android:offset="0.0" android:color="#FF06B6D4" />
+                <item android:offset="0.55" android:color="#FF22D3EE" />
+                <item android:offset="1.0" android:color="#FF7DD3FC" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Right glowing tailnet lane descending from right crest to center bridge ("M" right ribbon) -->
+    <path
+        android:pathData="M74,70 L74,42 C74,37.8 68.8,35.6 65.7,38.7 L54,50.8 L54,61.6 L66.5,48.5 L66.5,70 C66.5,72.1 68.2,73.8 70.25,73.8 C72.3,73.8 74,72.1 74,70 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="54"
+                android:startY="37"
+                android:endX="74"
+                android:endY="72"
+                android:type="linear">
+                <item android:offset="0.0" android:color="#FF60A5FA" />
+                <item android:offset="0.45" android:color="#FF818CF8" />
+                <item android:offset="1.0" android:color="#FFC084FC" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Luminous bridge keystone diamond at portal apex -->
+    <path
+        android:pathData="M54,48 L59.4,54.2 L54,60.4 L48.6,54.2 Z"
+        android:fillColor="#FFFFFFFF" />
+
+    <!-- Accent top sparkle dot -->
+    <path
+        android:pathData="M54,34.5 L56.2,39 L60.7,41.2 L56.2,43.4 L54,47.9 L51.8,43.4 L47.3,41.2 L51.8,39 Z"
+        android:fillColor="#66E0F2FE" />
+</vector>

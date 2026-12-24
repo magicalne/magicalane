@@ -270,7 +270,7 @@ where
     }
 }
 
-async fn query_once<C, IO>(mut connector: C, query: &[u8]) -> io::Result<Vec<u8>>
+pub(crate) async fn query_once<C, IO>(mut connector: C, query: &[u8]) -> io::Result<Vec<u8>>
 where
     C: Connector<Connection = IO> + Send + 'static + Clone,
     IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -486,7 +486,7 @@ pub async fn serve_client_fakeip_tcp<C, IO>(
 }
 
 /// Answer one query from the fake map; non-fakeable qtypes tunnel.
-async fn answer_fakeip<C, IO>(
+pub(crate) async fn answer_fakeip<C, IO>(
     map: Arc<FakeIpMap>,
     aaaa: AaaaMode,
     v6_intercept_active: bool,

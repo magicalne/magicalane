@@ -1,0 +1,29 @@
+[workspace]
+
+[package]
+name = "magicalane_android"
+version = "0.1.7"
+edition = "2024"
+
+[lib]
+name = "magicalane_android"
+crate-type = ["cdylib"]
+
+[dependencies]
+magicalane = { package = "magicalane", path = "../..", features = ["tun-mode"] }
+anyhow = "1.0"
+jni = "0.21"
+android_logger = "0.14"
+libc = "0.2"
+log = "0.4"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+toml = "0.5.8"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true

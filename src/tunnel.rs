@@ -105,6 +105,15 @@ impl TunnelConnector {
             TunnelConnector::Tcp(_) => "tcp",
         }
     }
+
+    /// Reset any cached transport state (e.g. after Wi-Fi <-> cellular handover).
+    pub async fn reset_connection(&self) {
+        match self {
+            TunnelConnector::Quic(c) => c.reset_connection().await,
+            TunnelConnector::Kcp(c) => c.reset_pool().await,
+            TunnelConnector::Tcp(_) => {}
+        }
+    }
 }
 
 impl Connector for TunnelConnector {
@@ -372,6 +381,33 @@ impl std::fmt::Display for PoolError {
 
 impl std::error::Error for PoolError {}
 
+/// Structured health snapshot of a single tunnel server.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ServerSnapshot {
+    pub name: String,
+    pub protocol: String,
+    pub alive: bool,
+    pub latency_ms: Option<u64>,
+    pub consecutive_failures: u32,
+}
+
+/// Structured snapshot of a proxy group.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct GroupSnapshot {
+    pub name: String,
+    pub gtype: String,
+    pub members: Vec<String>,
+    pub chosen: Option<String>,
+}
+
+/// Structured snapshot of the whole `ProxyPool`.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PoolSnapshot {
+    pub default: String,
+    pub servers: Vec<ServerSnapshot>,
+    pub groups: Vec<GroupSnapshot>,
+}
+
 impl ProxyPool {
     /// Single-server pool (back-compat shape).
     pub fn single(connector: TunnelConnector) -> Self {
@@ -636,6 +672,94 @@ impl ProxyPool {
         })
     }
 
+    /// Drop all cached transport connections (e.g. on network handover).
+    pub async fn reset_connections(&self) {
+        let entries: Vec<Arc<ServerEntry>> = self.inner.servers.values().cloned().collect();
+        for e in entries {
+            e.connector.reset_connection().await;
+        }
+    }
+
+    /// Return a deterministic snapshot of server health and group choices.
+    pub fn snapshot(&self) -> PoolSnapshot {
+        let mut servers: Vec<ServerSnapshot> = self
+            .inner
+            .servers
+            .values()
+            .map(|e| {
+                let h = e.state.read().unwrap();
+                ServerSnapshot {
+                    name: e.name.to_string(),
+                    protocol: e.connector.protocol().to_string(),
+                    alive: h.alive,
+                    latency_ms: h.latency.map(|d| d.as_millis() as u64),
+                    consecutive_failures: h.consecutive_failures,
+                }
+            })
+            .collect();
+        servers.sort_by(|a, b| a.name.cmp(&b.name));
+
+        let mut groups: Vec<GroupSnapshot> = self
+            .inner
+            .groups
+            .values()
+            .map(|g| GroupSnapshot {
+                name: g.name.to_string(),
+                gtype: match g.strategy {
+                    Strategy::UrlTest { .. } => "url-test",
+                    Strategy::Fallback => "fallback",
+                    Strategy::LoadBalance { sticky: true } => "load-balance(sticky)",
+                    Strategy::LoadBalance { sticky: false } => "load-balance(rr)",
+                }
+                .to_string(),
+                members: g.members.clone(),
+                chosen: g.chosen().map(|s| s.to_string()),
+            })
+            .collect();
+        groups.sort_by(|a, b| a.name.cmp(&b.name));
+
+        PoolSnapshot {
+            default: self.inner.default.to_string(),
+            servers,
+            groups,
+        }
+    }
+
+    /// Trigger an immediate health probe across every group (and, if no
+    /// groups are configured, directly probe every server via HTTP 204).
+    pub async fn probe_once(&self) {
+        if self.inner.groups.is_empty() {
+            let entries: Vec<Arc<ServerEntry>> = self.inner.servers.values().cloned().collect();
+            let url = "http://www.gstatic.com/generate_204";
+            let Ok(u) = crate::httpfetch::parse_url(url) else {
+                return;
+            };
+            let addr = crate::httpfetch::url_addr(&u);
+            for entry in entries {
+                let started = std::time::Instant::now();
+                let ok = probe_one(&entry.connector, addr.clone(), &u).await;
+                let elapsed = started.elapsed();
+                let r = if ok {
+                    ProbeResult::Ok(elapsed)
+                } else {
+                    ProbeResult::Failed
+                };
+                let mut h = entry.state.write().unwrap();
+                record_probe(&mut h, r);
+            }
+            return;
+        }
+        let jobs: Vec<(Arc<str>, String)> = self
+            .inner
+            .groups
+            .values()
+            .map(|g| (g.name.clone(), g.probe_url.clone()))
+            .collect();
+        for (gname, url) in jobs {
+            probe_cycle(self, &gname, &url).await;
+        }
+    }
+
     /// Log the pool layout at startup.
     pub fn log_layout(&self) {
         let mut names: Vec<&str> = self.inner.servers.keys().map(|s| &**s).collect();
@@ -701,14 +825,45 @@ pub async fn build_connector(
     kcp_tuning: &Option<crate::config::KcpTuning>,
     quic_tuning: &Option<crate::config::QuicTuning>,
 ) -> crate::error::Result<TunnelConnector> {
+    build_connector_ext(
+        host,
+        port,
+        protocol,
+        ca_path,
+        None,
+        None,
+        tls,
+        password,
+        kcp_tuning,
+        quic_tuning,
+    )
+    .await
+}
+
+/// Extended connector builder accepting optional inline CA PEM and pinned IP.
+#[allow(clippy::too_many_arguments)]
+pub async fn build_connector_ext(
+    host: &str,
+    port: u16,
+    protocol: &str,
+    ca_path: Option<String>,
+    ca_pem: Option<String>,
+    pinned_ip: Option<std::net::IpAddr>,
+    tls: bool,
+    password: &[u8],
+    kcp_tuning: &Option<crate::config::KcpTuning>,
+    quic_tuning: &Option<crate::config::QuicTuning>,
+) -> crate::error::Result<TunnelConnector> {
     match crate::config::Protocol::from_opt(&Some(protocol.to_string()))
         .unwrap_or(crate::config::Protocol::Quic)
     {
         crate::config::Protocol::Quic => {
-            let quic_client = crate::quic::client::ClientActorHndler::new(
+            let quic_client = crate::quic::client::ClientActorHndler::new_with_opts(
                 host.to_string(),
                 port,
                 ca_path.map(std::path::PathBuf::from),
+                ca_pem,
+                pinned_ip,
                 password.to_vec(),
                 quic_tuning.clone(),
             )
@@ -718,10 +873,12 @@ pub async fn build_connector(
             )))
         }
         crate::config::Protocol::Kcp => {
-            let c = crate::kcp::connector::KcpConnector::new(
+            let c = crate::kcp::connector::KcpConnector::new_with_opts(
                 host.to_string(),
                 port,
                 ca_path.map(std::path::PathBuf::from),
+                ca_pem,
+                pinned_ip,
                 password.to_vec(),
                 tls,
                 kcp_tuning.clone(),
@@ -730,10 +887,12 @@ pub async fn build_connector(
             Ok(TunnelConnector::Kcp(c))
         }
         crate::config::Protocol::Tcp => {
-            let c = crate::tcp::connector::TcpConnector::new(
+            let c = crate::tcp::connector::TcpConnector::new_with_opts(
                 host,
                 port,
                 ca_path.map(std::path::PathBuf::from),
+                ca_pem,
+                pinned_ip,
                 password.to_vec(),
                 tls,
             )?;
@@ -742,22 +901,30 @@ pub async fn build_connector(
     }
 }
 
-/// Spawn one health-probe task per group (immediate probe, then on
-/// `interval`). Servers not referenced by any group are never probed
-/// (they stay "alive" until a real connect fails).
-pub fn spawn_probes(pool: ProxyPool) {
+/// Spawn one health-probe task per group and return the handles so callers
+/// (e.g. Android VPN service) can abort them cleanly on stop/restart.
+pub fn spawn_probes_handles(pool: ProxyPool) -> Vec<tokio::task::JoinHandle<()>> {
+    let mut handles = Vec::new();
     for g in pool.groups().values() {
         let pool = pool.clone();
         let gname: Arc<str> = g.name.clone();
         let url = g.probe_url.clone();
         let interval = g.interval;
-        tokio::spawn(async move {
+        handles.push(tokio::spawn(async move {
             loop {
                 probe_cycle(&pool, &gname, &url).await;
                 tokio::time::sleep(interval).await;
             }
-        });
+        }));
     }
+    handles
+}
+
+/// Spawn one health-probe task per group (immediate probe, then on
+/// `interval`). Servers not referenced by any group are never probed
+/// (they stay "alive" until a real connect fails).
+pub fn spawn_probes(pool: ProxyPool) {
+    let _ = spawn_probes_handles(pool);
 }
 
 /// Collect the distinct servers under a group (recursing through

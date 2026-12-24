@@ -54,17 +54,29 @@ impl KcpConnector {
         tls: bool,
         tuning: Option<KcpTuning>,
     ) -> Result<Self> {
-        let remote = (server_name.as_str(), port)
-            .to_socket_addrs()?
-            .find(|a| a.is_ipv4())
-            .ok_or(crate::error::Error::UnknownRemoteHost)?;
+        Self::new_with_opts(server_name, port, ca_path, None, None, passwd, tls, tuning)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_opts(
+        server_name: String,
+        port: u16,
+        ca_path: Option<PathBuf>,
+        ca_pem: Option<String>,
+        pinned_ip: Option<IpAddr>,
+        passwd: Vec<u8>,
+        tls: bool,
+        tuning: Option<KcpTuning>,
+    ) -> Result<Self> {
+        let remote = match pinned_ip {
+            Some(ip) => SocketAddr::new(ip, port),
+            None => (server_name.as_str(), port)
+                .to_socket_addrs()?
+                .find(|a| a.is_ipv4())
+                .ok_or(crate::error::Error::UnknownRemoteHost)?,
+        };
         let connector = if tls {
-            let mut roots = rustls::RootCertStore::empty();
-            if let Some(path) = &ca_path {
-                for cert in crate::load_private_cert(path)? {
-                    roots.add(cert)?;
-                }
-            }
+            let roots = crate::build_root_store(ca_path.as_deref(), ca_pem.as_deref())?;
             let mut cfg = rustls::ClientConfig::builder()
                 .with_root_certificates(roots)
                 .with_no_client_auth();
@@ -81,6 +93,11 @@ impl KcpConnector {
             tuning: tuning.unwrap_or_default(),
             pool: Arc::new(tokio::sync::Mutex::new(Vec::new())),
         })
+    }
+
+    /// Clear prewarmed KCP sessions (e.g. on network handover).
+    pub async fn reset_pool(&self) {
+        self.pool.lock().await.clear();
     }
 
     /// Fill the pool with pre-authenticated sessions in the background.

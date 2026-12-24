@@ -10,11 +10,39 @@ use structopt::StructOpt;
 struct Opt {
     #[structopt(long)]
     config: String,
+    /// Serve this client config as a one-time `.mgl` bundle with a terminal QR code
+    /// so Magicalane Android can import config + CA certs + rule lists in one scan.
+    #[structopt(long)]
+    share: bool,
+    /// Print an offline `magicalane://import?b=...` QR code (works for small configs).
+    #[structopt(long)]
+    qr_offline: bool,
+    /// Export this client config (with referenced certs/lists) to a `.mgl` bundle file.
+    #[structopt(long)]
+    export: Option<String>,
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let opt: Opt = Opt::from_args();
+    if let Some(out_path) = opt.export {
+        let bundle = lib::bundle::pack_config_file(std::path::Path::new(&opt.config))?;
+        let bytes = lib::bundle::encode_mgl(&bundle)?;
+        std::fs::write(&out_path, &bytes)?;
+        println!(
+            "Exported '{}' -> {out_path} ({} cert(s), {} file(s), {} bytes)",
+            bundle.name,
+            bundle.certs.len(),
+            bundle.files.len(),
+            bytes.len()
+        );
+        return Ok(());
+    }
+    if opt.share || opt.qr_offline {
+        lib::bundle::serve_ephemeral_share(std::path::Path::new(&opt.config), opt.qr_offline)
+            .await?;
+        return Ok(());
+    }
     let config_path = opt.config.clone();
     let content = std::fs::read(&opt.config)?;
     let config: Config = toml::from_slice(&content)?;
@@ -193,11 +221,17 @@ async fn start_with_config(config: Config, config_path: Option<String>) -> Resul
 
             // One connector per server (mixed transports allowed);
             // shared with the status-page probe matrix.
-            let primary = lib::tunnel::build_connector(
+            let routing_pin_ip = routing
+                .as_ref()
+                .and_then(|r| r.server_ip.as_deref())
+                .and_then(|s| s.parse::<std::net::IpAddr>().ok());
+            let primary = lib::tunnel::build_connector_ext(
                 &proxy.host,
                 proxy.port,
                 proxy.protocol.as_deref().unwrap_or("quic"),
                 proxy.ca_path.clone(),
+                proxy.ca_pem.clone(),
+                routing_pin_ip,
                 proxy.tls.unwrap_or(true),
                 password.as_bytes(),
                 &kcp_tuning,
@@ -207,11 +241,16 @@ async fn start_with_config(config: Config, config_path: Option<String>) -> Resul
             let mut entries: Vec<(std::sync::Arc<str>, lib::tunnel::TunnelConnector)> =
                 vec![(std::sync::Arc::from("default"), primary)];
             for s in &extra_servers {
-                let c = lib::tunnel::build_connector(
+                let s_pin =
+                    s.ip.as_deref()
+                        .and_then(|p| p.parse::<std::net::IpAddr>().ok());
+                let c = lib::tunnel::build_connector_ext(
                     &s.host,
                     s.port,
                     s.protocol.as_deref().unwrap_or("quic"),
                     s.ca_path.clone(),
+                    s.ca_pem.clone(),
+                    s_pin,
                     s.tls.unwrap_or(true),
                     password.as_bytes(),
                     &kcp_tuning,

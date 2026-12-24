@@ -12,6 +12,7 @@
 
 use std::io;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use log::info;
 
 #[cfg(target_os = "linux")]
@@ -176,6 +177,19 @@ pub fn tun_teardown(dev: &str, server_ips: &[std::net::Ipv4Addr]) {
     }
     info!("tun routes removed ({dev})");
 }
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn tun_apply(
+    _dev: &str,
+    _v4: &str,
+    _v6: &str,
+    _server_ips: &[std::net::Ipv4Addr],
+) -> io::Result<()> {
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn tun_teardown(_dev: &str, _server_ips: &[std::net::Ipv4Addr]) {}
 
 /// Original default gateway (macOS), captured before capture routes
 /// exist. `route -n get default` -> "gateway: x.x.x.x".

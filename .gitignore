@@ -15,3 +15,14 @@ env/bench-results/
 env/soak/
 env/soak-base*/
 env/soak-results/
+env/android-verify-out/
+
+# android build artifacts & secrets
+android/.gradle/
+android/build/
+android/app/build/
+android/app/src/main/jniLibs/
+android/rust/target/
+android/local.properties
+android/*.jks
+android/*.keystore

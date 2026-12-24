@@ -255,6 +255,8 @@ pub struct ProxyConfig {
     pub host: String,
     pub port: u16,
     pub ca_path: Option<String>,
+    #[serde(default)]
+    pub ca_pem: Option<String>,
     pub protocol: Option<String>,
     pub tls: Option<bool>,
 }
@@ -275,6 +277,8 @@ pub struct ServerSpec {
     pub host: String,
     pub port: u16,
     pub ca_path: Option<String>,
+    #[serde(default)]
+    pub ca_pem: Option<String>,
     pub protocol: Option<String>,
     pub tls: Option<bool>,
     /// Optional pinned IP (anti-pollution bootstrap, per server).
@@ -632,6 +636,9 @@ pub struct StatusTarget {
     /// CA bundle for the tunnel TLS; default = primary proxy's CA.
     #[serde(default)]
     pub ca_path: Option<String>,
+    /// Inline PEM CA certificate (alternative to `ca_path`).
+    #[serde(default)]
+    pub ca_pem: Option<String>,
     /// TLS for kcp/tcp transports (default true).
     #[serde(default)]
     pub tls: Option<bool>,

@@ -290,6 +290,10 @@ cargo clippy --all-targets        # lint (CI-clean)
 ./env/down.sh                     # tear the lab down
 ```
 
+## Android Client
+
+Magicalane includes a native Android app (Kotlin + Jetpack Compose + Material Design 3) with the embedded Rust tunnel core, built-in **Tailscale (`tsnet`)** running inside the same `VpnService`, QR/URL/`.mgl` desktop-to-phone config sync (`magicalane --config client.toml --share`), and a universal installable APK published on every GitHub Release. See [`docs/android.md`](docs/android.md) for setup, sync, Tailscale/Headscale, and emulator verification details.
+
 The lab (`env/`) exercises every feature against real containers:
 transports, transparent modes, fake-IP, routing, groups, providers,
 auth, kill -9 residue checks. Transport benchmarks: `env/bench.sh`.

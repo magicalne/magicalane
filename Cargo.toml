@@ -1,6 +1,6 @@
 [package]
 name = "magicalane"
-version = "0.1.7"
+version = "0.2.0"
 authors = ["magicalne"]
 edition = "2024"
 rust-version = "1.85"

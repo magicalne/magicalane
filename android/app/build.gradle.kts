@@ -5,8 +5,8 @@ plugins {
     alias(libs.plugins.kotlin.serialization)
 }
 
-val appVersionName = (project.findProperty("versionName") as String?) ?: "0.1.7"
-val appVersionCode = (project.findProperty("versionCode") as String?)?.toIntOrNull() ?: 107
+val appVersionName = (project.findProperty("versionName") as String?) ?: "0.2.0"
+val appVersionCode = (project.findProperty("versionCode") as String?)?.toIntOrNull() ?: 200
 
 android {
     namespace = "com.magicalane.android"

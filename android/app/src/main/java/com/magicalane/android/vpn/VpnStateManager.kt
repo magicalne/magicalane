@@ -194,7 +194,7 @@ object VpnStateManager {
         }.distinct()
         val subnetsJson = NativeCore.json.encodeToString(status.acceptedSubnets)
         val hostsJson = NativeCore.json.encodeToString(hosts)
-        val key = "${status.socksPort}:${status.udpPort}:${status.dnsPort}:${status.magicDnsSuffix}:$subnetsJson:$hostsJson:$fallback"
+        val key = "${status.socksPort}:${status.udpPort}:${status.dnsPort}:${status.bridgeToken}:${status.magicDnsSuffix}:$subnetsJson:$hostsJson:$fallback"
         if (key != lastTsPushKey) {
             lastTsPushKey = key
             NativeCore.updateTailscale(
@@ -205,6 +205,7 @@ object VpnStateManager {
                 magicDnsSuffix = status.magicDnsSuffix,
                 peerHostsJson = hostsJson,
                 routeViaProxyFallback = fallback,
+                bridgeToken = status.bridgeToken,
             )
         }
     }

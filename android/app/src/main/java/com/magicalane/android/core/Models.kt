@@ -149,6 +149,7 @@ data class TailscaleStatus(
     val socksPort: Int = 0,
     val udpPort: Int = 0,
     val dnsPort: Int = 0,
+    val bridgeToken: String = "",
     val error: String? = null,
 )
 
@@ -158,6 +159,7 @@ data class TailscaleStartResponse(
     val socksPort: Int = 0,
     val udpPort: Int = 0,
     val dnsPort: Int = 0,
+    val bridgeToken: String = "",
     val error: String? = null,
 )
 

@@ -29,6 +29,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -51,6 +52,7 @@ class MagicalaneVpnService : VpnService() {
     private var notifJob: Job? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var lastNetwork: Network? = null
+    private var lastDns: List<String> = emptyList()
     @Volatile
     private var stopping = false
 
@@ -135,11 +137,13 @@ class MagicalaneVpnService : VpnService() {
 
         val pfd = runCatching { builder.establish() }.getOrElse {
             VpnStateManager.setError("VpnService.establish failed: ${it.message}")
+            stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
             return
         }
         if (pfd == null) {
             VpnStateManager.setError("VPN permission was denied or revoked.")
+            stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
             return
         }
@@ -214,6 +218,15 @@ class MagicalaneVpnService : VpnService() {
     override fun onDestroy() {
         notifJob?.cancel()
         unregisterNetworkCallback()
+        runCatching { tunPfd?.close() }
+        tunPfd = null
+        if (!stopping && VpnStateManager.state.value.mode == ConnectionMode.VPN &&
+            VpnStateManager.state.value.phase in setOf(TunnelPhase.CONNECTED, TunnelPhase.CONNECTING)
+        ) {
+            NativeCore.stop()
+            VpnStateManager.setDisconnected()
+        }
+        scope.cancel()
         super.onDestroy()
     }
 
@@ -227,18 +240,21 @@ class MagicalaneVpnService : VpnService() {
             override fun onAvailable(network: Network) {
                 if (lastNetwork != null && lastNetwork != network) {
                     val dns = NetworkUtils.activeDnsServers(this@MagicalaneVpnService)
-                    NativeCore.updateNetwork(dns)
+                    lastDns = dns
+                    NativeCore.updateNetwork(dns, resetConnections = true)
                     TailscaleBridge.updateInterfaces(NetworkUtils.interfacesJson())
                 }
                 lastNetwork = network
             }
 
             override fun onLinkPropertiesChanged(network: Network, lp: LinkProperties) {
+                if (network != lastNetwork) return
                 val dns = lp.dnsServers
                     .mapNotNull { it.hostAddress }
                     .filterNot { it.startsWith("198.18.255.") }
-                if (dns.isNotEmpty()) {
-                    NativeCore.updateNetwork(dns)
+                if (dns.isNotEmpty() && dns != lastDns) {
+                    lastDns = dns
+                    NativeCore.updateNetwork(dns, resetConnections = false)
                 }
                 TailscaleBridge.updateInterfaces(NetworkUtils.interfacesJson())
             }

@@ -386,9 +386,11 @@ ui_wait_text "Magicalane" 20 || fail "App did not render Home screen"
 sleep 2
 snap "02-home-disconnected"
 
-# 11. Test Config Sync via `magicalane --share` deep link!
+# 11. Test Config Sync via `magicalane --share` deep link (with confirmation dialog)!
 echo "=== Testing Config Sync via magicalane://fetch deep link ==="
 "$ADB" -s "$SERIAL" shell am start -a android.intent.action.VIEW -d "magicalane://fetch?url=${SHARE_URL}" >/dev/null
+ui_wait_text "Import from link?" 15 || fail "Deep-link confirmation dialog did not appear"
+ui_tap "Import"
 sleep 3
 # Navigate to Profiles tab, assert imported profile is visible, & capture screenshot
 ui_tap "Profiles" --bottom
@@ -522,7 +524,7 @@ ui_wait_text "Disconnected" 15 || fail "Local Proxy failed to stop"
 
 # 16. Logcat crash / panic audit
 echo "=== Scanning logcat for crashes or panics ==="
-CRASH_LOG="$("$ADB" -s "$SERIAL" logcat -d | grep -E "FATAL EXCEPTION|AndroidRuntime.*FATAL|panicked at|panic:" || true)"
+CRASH_LOG="$("$ADB" -s "$SERIAL" logcat -d | grep -E "FATAL EXCEPTION|AndroidRuntime.*FATAL|Fatal signal|panicked at|panic:" || true)"
 if [[ -n "$CRASH_LOG" ]]; then
   echo "$CRASH_LOG"
   fail "Found crash or panic in logcat!"

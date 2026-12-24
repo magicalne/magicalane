@@ -24,14 +24,14 @@ use jni::{
 use magicalane::{
     bundle,
     config::{Config, Kind, TproxyMode},
-    connector::DirectConnector,
+    connector::{Connector, DirectConnector},
     dns::{self, AaaaMode, FakeIpMap},
     httpfetch, proxy,
-    routing::{IpRanges, RoutingEngine},
+    routing::{Action, IpRanges, RoutingEngine, Target},
     socks5,
-    tproxy::TproxyRouter,
+    tproxy::{Remote, TproxyRouter},
     tun::{RoutingModeOverride, TailscaleBridgeState, TunServeOptions},
-    tunnel::{self, ProxyPool, RoutedConnector},
+    tunnel::{self, ProxyPool, TunnelStream},
 };
 use serde::{Deserialize, Serialize};
 use tokio::{runtime::Runtime, sync::watch, task::JoinHandle};
@@ -101,6 +101,7 @@ struct ActiveSession {
     mode: &'static str,
     started_at: Instant,
     socks_port: u16,
+    socks5_auth: Option<(String, String)>,
     shutdown_tx: watch::Sender<bool>,
     pool: ProxyPool,
     direct_resolver: Arc<dns::resolve::Resolver>,
@@ -111,11 +112,107 @@ struct ActiveSession {
     last_error: Arc<Mutex<Option<String>>>,
 }
 
+#[derive(Clone)]
+struct AndroidRoutedConnector {
+    pool: ProxyPool,
+    router: TproxyRouter,
+    tailscale: Arc<RwLock<TailscaleBridgeState>>,
+    routing_override: Arc<RwLock<RoutingModeOverride>>,
+}
+
+impl Connector for AndroidRoutedConnector {
+    type Connection = Remote<TunnelStream>;
+
+    fn connect(
+        &mut self,
+        a: socks5::proto::Addr,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = std::io::Result<Self::Connection>> + Send + 'static>,
+    > {
+        let pool = self.pool.clone();
+        let router = self.router.clone();
+        let tailscale = self.tailscale.clone();
+        let routing_override = self.routing_override.clone();
+        Box::pin(async move {
+            let addr = match &a {
+                socks5::proto::Addr::SocketAddr(sa) => {
+                    if let Some(dom) = router.fake_map.lookup(sa.ip()) {
+                        socks5::proto::Addr::DomainName(dom.into_bytes(), sa.port())
+                    } else {
+                        a.clone()
+                    }
+                }
+                socks5::proto::Addr::DomainName(_, _) => a.clone(),
+            };
+            let (ts_port, ts_token, is_ts, ts_fb) = {
+                let ts = tailscale.read().unwrap();
+                let hit = match &addr {
+                    socks5::proto::Addr::SocketAddr(sa) => ts.is_tailnet_ip(sa.ip()),
+                    socks5::proto::Addr::DomainName(h, _) => {
+                        ts.is_tailnet_domain(&String::from_utf8_lossy(h))
+                    }
+                };
+                (
+                    ts.socks_port,
+                    ts.bridge_token.clone(),
+                    hit,
+                    ts.route_via_proxy_fallback,
+                )
+            };
+            if is_ts {
+                if ts_port != 0 {
+                    let s = magicalane::tun::dial_local_socks5(ts_port, &addr, ts_token.as_deref())
+                        .await?;
+                    return Ok(Remote::Direct(s));
+                }
+                if ts_fb {
+                    let stream = pool.connect(None, addr, None).await?;
+                    return Ok(Remote::Tunnel(stream));
+                }
+            }
+            let ov = *routing_override.read().unwrap();
+            let (routed_addr, decision) = match ov {
+                RoutingModeOverride::Global => (addr, magicalane::routing::Decision::proxy()),
+                RoutingModeOverride::Direct => (addr, magicalane::routing::Decision::direct()),
+                RoutingModeOverride::Rules => match &addr {
+                    socks5::proto::Addr::SocketAddr(sa) => {
+                        (addr.clone(), router.routing.decide(Target::Ip(sa.ip())))
+                    }
+                    socks5::proto::Addr::DomainName(h, _) => (
+                        addr.clone(),
+                        router
+                            .routing
+                            .decide(Target::Domain(&String::from_utf8_lossy(h))),
+                    ),
+                },
+            };
+            match decision.action {
+                Action::Direct => {
+                    let mut direct = router.direct.clone();
+                    let out = direct.connect(routed_addr).await?;
+                    Ok(Remote::Direct(out))
+                }
+                Action::Proxy => {
+                    let stream = pool
+                        .connect(decision.server.as_deref(), routed_addr, None)
+                        .await?;
+                    Ok(Remote::Tunnel(stream))
+                }
+            }
+        })
+    }
+}
+
 static RUNTIME: OnceLock<Runtime> = OnceLock::new();
 static LOG_RING: OnceLock<Arc<LogRing>> = OnceLock::new();
 static INIT_DONE: OnceLock<()> = OnceLock::new();
 static SESSION: OnceLock<Mutex<Option<ActiveSession>>> = OnceLock::new();
+static LIFECYCLE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static LAST_ERROR: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+fn lifecycle_lock() -> &'static Mutex<()> {
+    LIFECYCLE_LOCK.get_or_init(|| Mutex::new(()))
+}
 
 fn runtime() -> &'static Runtime {
     RUNTIME.get_or_init(|| {
@@ -142,6 +239,7 @@ fn global_err() -> &'static Mutex<Option<String>> {
 
 fn ensure_init() {
     INIT_DONE.get_or_init(|| {
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let android = android_logger::AndroidLogger::new(
             android_logger::Config::default()
@@ -170,12 +268,12 @@ fn jstr_array(env: &mut JNIEnv, arr: &JObjectArray) -> Vec<String> {
     };
     let mut out = Vec::with_capacity(len.max(0) as usize);
     for i in 0..len {
-        if let Ok(obj) = env.get_object_array_element(arr, i) {
-            if !obj.is_null() {
-                let js = JString::from(obj);
-                if let Ok(s) = env.get_string(&js) {
-                    out.push(s.into());
-                }
+        if let Ok(obj) = env.get_object_array_element(arr, i)
+            && !obj.is_null()
+        {
+            let js = JString::from(obj);
+            if let Ok(s) = env.get_string(&js) {
+                out.push(s.into());
             }
         }
     }
@@ -231,7 +329,7 @@ fn stop_active_session() {
     if let Some(sess) = maybe {
         let _ = sess.shutdown_tx.send(true);
         let rt = runtime();
-        let _ = rt.block_on(async {
+        rt.block_on(async {
             let deadline = tokio::time::Instant::now() + Duration::from_millis(600);
             while !sess.handles.iter().all(|h| h.is_finished())
                 && tokio::time::Instant::now() < deadline
@@ -361,15 +459,16 @@ fn parse_cidr_list(json: &str) -> IpRanges {
         .unwrap_or_default();
     let mut parsed = Vec::new();
     for c in items {
-        if let Some((ip_s, len_s)) = c.split_once('/') {
-            if let (Ok(ip), Ok(len)) = (ip_s.trim().parse::<IpAddr>(), len_s.trim().parse::<u8>()) {
-                parsed.push((ip, len));
-            }
+        if let Some((ip_s, len_s)) = c.split_once('/')
+            && let (Ok(ip), Ok(len)) = (ip_s.trim().parse::<IpAddr>(), len_s.trim().parse::<u8>())
+        {
+            parsed.push((ip, len));
         }
     }
     IpRanges::from_cidrs(&parsed)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn start_common(
     toml_text: String,
     data_dir: String,
@@ -468,15 +567,14 @@ async fn start_common(
     // Ensure fakeip cache (if configured) points to app-writable storage.
     let data_path = PathBuf::from(&data_dir);
     let _ = std::fs::create_dir_all(&data_path);
-    if let Some(ref cpath) = routing_cfg.fakeip_cache {
-        if !Path::new(cpath)
+    if let Some(ref cpath) = routing_cfg.fakeip_cache
+        && !Path::new(cpath)
             .parent()
             .map(|p| p.exists())
             .unwrap_or(false)
-        {
-            routing_cfg.fakeip_cache =
-                Some(data_path.join("fakeip.map").to_string_lossy().into_owned());
-        }
+    {
+        routing_cfg.fakeip_cache =
+            Some(data_path.join("fakeip.map").to_string_lossy().into_owned());
     }
     let engine = Arc::new(
         RoutingEngine::from_config(&routing_cfg).map_err(|e| format!("routing error: {e}"))?,
@@ -564,6 +662,11 @@ async fn start_common(
     let listen_port =
         socks_port_override.unwrap_or(if socks5_port == 0 { 1080 } else { socks5_port });
     let listen_allow_lan = allow_lan_override.unwrap_or(allow_lan.unwrap_or(false));
+    let users = socks5_users.unwrap_or_default();
+    let socks5_auth = users
+        .first()
+        .and_then(|entry| entry.split_once(':'))
+        .map(|(u, p)| (u.to_string(), p.to_string()));
     let mut socks = socks5::server::Server::new(
         Some(listen_port),
         if allow_lan_override.is_some() {
@@ -572,8 +675,13 @@ async fn start_common(
             bind.as_deref()
         },
         listen_allow_lan,
-        socks5_users.unwrap_or_default(),
-        RoutedConnector::new(pool.clone(), router.clone()),
+        users,
+        AndroidRoutedConnector {
+            pool: pool.clone(),
+            router: router.clone(),
+            tailscale: tailscale_state.clone(),
+            routing_override: routing_override.clone(),
+        },
         cfg.bandwidth,
     )
     .await
@@ -604,7 +712,7 @@ async fn start_common(
             aaaa,
             v6_intercept: true,
             fakeip_filter,
-            drop_dot_853: drop_dot_853,
+            drop_dot_853,
             tailscale: tailscale_state.clone(),
             routing_override: routing_override.clone(),
             shutdown: Some(shutdown_rx),
@@ -638,6 +746,7 @@ async fn start_common(
             mode,
             started_at: Instant::now(),
             socks_port: listen_port,
+            socks5_auth,
             shutdown_tx,
             pool,
             direct_resolver,
@@ -722,11 +831,12 @@ pub extern "system" fn Java_com_magicalane_android_core_NativeCore_nativeValidat
                     {
                         return false;
                     }
-                    if let Some(p) = ca_path {
-                        if !p.trim().is_empty() && !Path::new(p).exists() {
-                            warnings.push(format!("Server '{name}' CA file missing: {p}"));
-                            return true;
-                        }
+                    if let Some(p) = ca_path
+                        && !p.trim().is_empty()
+                        && !Path::new(p).exists()
+                    {
+                        warnings.push(format!("Server '{name}' CA file missing: {p}"));
+                        return true;
                     }
                     false
                 };
@@ -885,6 +995,7 @@ pub extern "system" fn Java_com_magicalane_android_core_NativeCore_nativeStartVp
     dns_servers: JObjectArray,
 ) -> jstring {
     ensure_init();
+    let _lc = lifecycle_lock().lock().unwrap();
     stop_active_session();
     let text = jstr(&mut env, &toml_text);
     let dir = jstr(&mut env, &data_dir);
@@ -941,6 +1052,7 @@ pub extern "system" fn Java_com_magicalane_android_core_NativeCore_nativeStartLo
     dns_servers: JObjectArray,
 ) -> jstring {
     ensure_init();
+    let _lc = lifecycle_lock().lock().unwrap();
     stop_active_session();
     let text = jstr(&mut env, &toml_text);
     let dir = jstr(&mut env, &data_dir);
@@ -993,6 +1105,7 @@ pub extern "system" fn Java_com_magicalane_android_core_NativeCore_nativeStop(
     _cls: JClass,
 ) -> jboolean {
     ensure_init();
+    let _lc = lifecycle_lock().lock().unwrap();
     stop_active_session();
     1
 }
@@ -1002,6 +1115,7 @@ pub extern "system" fn Java_com_magicalane_android_core_NativeCore_nativeUpdateN
     mut env: JNIEnv,
     _cls: JClass,
     dns_servers: JObjectArray,
+    reset_connections: jboolean,
 ) {
     ensure_init();
     let addrs = parse_dns_addrs(&jstr_array(&mut env, &dns_servers));
@@ -1018,10 +1132,12 @@ pub extern "system" fn Java_com_magicalane_android_core_NativeCore_nativeUpdateN
         if !addrs.is_empty() {
             resolver.set_upstreams(addrs);
         }
-        runtime().spawn(async move {
-            pool.reset_connections().await;
-            log::info!("Network handover: reset transport connections");
-        });
+        if reset_connections != 0 {
+            runtime().spawn(async move {
+                pool.reset_connections().await;
+                log::info!("Network handover: reset transport connections");
+            });
+        }
     }
 }
 
@@ -1036,11 +1152,13 @@ pub extern "system" fn Java_com_magicalane_android_core_NativeCore_nativeUpdateT
     magic_dns_suffix: JString,
     peer_hosts_json: JString,
     route_via_proxy_fallback: jboolean,
+    bridge_token: JString,
 ) {
     ensure_init();
     let subnets_s = jstr(&mut env, &subnets_json);
     let suffix_s = jstr(&mut env, &magic_dns_suffix);
     let hosts_s = jstr(&mut env, &peer_hosts_json);
+    let token_s = jstr(&mut env, &bridge_token);
     let peer_hosts: HashSet<String> = serde_json::from_str::<Vec<String>>(&hosts_s)
         .unwrap_or_default()
         .into_iter()
@@ -1054,6 +1172,11 @@ pub extern "system" fn Java_com_magicalane_android_core_NativeCore_nativeUpdateT
         st.socks_port = socks_port.max(0) as u16;
         st.udp_port = udp_port.max(0) as u16;
         st.dns_port = dns_port.max(0) as u16;
+        st.bridge_token = if token_s.trim().is_empty() {
+            None
+        } else {
+            Some(token_s)
+        };
         st.extra_subnets = extra_subnets;
         st.magic_dns_suffix = if suffix_s.trim().is_empty() {
             None
@@ -1159,6 +1282,11 @@ pub extern "system" fn Java_com_magicalane_android_core_NativeCore_nativeRunSelf
 ) -> jstring {
     ensure_init();
     let url = jstr(&mut env, &target_url);
+    let socks5_auth = session_slot()
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|s| s.socks5_auth.clone());
     let resp = runtime().block_on(async move {
         let started = Instant::now();
         let res = tokio::time::timeout(Duration::from_secs(10), async {
@@ -1171,11 +1299,39 @@ pub extern "system" fn Java_com_magicalane_android_core_NativeCore_nativeRunSelf
             .await
             .map_err(|e| format!("local proxy connect failed: {e}"))?;
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
-            tcp.write_all(&[0x05, 0x01, 0x00])
-                .await
-                .map_err(|e| e.to_string())?;
-            let mut g = [0u8; 2];
-            tcp.read_exact(&mut g).await.map_err(|e| e.to_string())?;
+            if let Some((user, pass)) = socks5_auth {
+                tcp.write_all(&[0x05, 0x01, 0x02])
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let mut g = [0u8; 2];
+                tcp.read_exact(&mut g).await.map_err(|e| e.to_string())?;
+                if g != [0x05, 0x02] {
+                    return Err("SOCKS5 auth method rejected".into());
+                }
+                let ub = user.as_bytes();
+                let pb = pass.as_bytes();
+                let mut auth = Vec::with_capacity(3 + ub.len() + pb.len());
+                auth.push(0x01);
+                auth.push(ub.len() as u8);
+                auth.extend_from_slice(ub);
+                auth.push(pb.len() as u8);
+                auth.extend_from_slice(pb);
+                tcp.write_all(&auth).await.map_err(|e| e.to_string())?;
+                let mut ar = [0u8; 2];
+                tcp.read_exact(&mut ar).await.map_err(|e| e.to_string())?;
+                if ar != [0x01, 0x00] {
+                    return Err("SOCKS5 auth failed".into());
+                }
+            } else {
+                tcp.write_all(&[0x05, 0x01, 0x00])
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let mut g = [0u8; 2];
+                tcp.read_exact(&mut g).await.map_err(|e| e.to_string())?;
+                if g != [0x05, 0x00] {
+                    return Err("SOCKS5 greeting rejected".into());
+                }
+            }
             let mut req = vec![0x05, 0x01, 0x00];
             match addr {
                 socks5::proto::Addr::SocketAddr(sa) => match sa.ip() {

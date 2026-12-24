@@ -51,7 +51,7 @@ object NativeCore {
     ): String
 
     external fun nativeStop(): Boolean
-    external fun nativeUpdateNetwork(dnsServers: Array<String>)
+    external fun nativeUpdateNetwork(dnsServers: Array<String>, resetConnections: Boolean)
     external fun nativeUpdateTailscale(
         socksPort: Int,
         udpPort: Int,
@@ -60,6 +60,7 @@ object NativeCore {
         magicDnsSuffix: String,
         peerHostsJson: String,
         routeViaProxyFallback: Boolean,
+        bridgeToken: String,
     )
 
     external fun nativeSetRoutingOverride(overrideMode: Int)
@@ -161,9 +162,9 @@ object NativeCore {
         runCatching { nativeStop() }
     }
 
-    fun updateNetwork(dnsServers: List<String>) {
+    fun updateNetwork(dnsServers: List<String>, resetConnections: Boolean = false) {
         if (!isLoaded) return
-        runCatching { nativeUpdateNetwork(dnsServers.toTypedArray()) }
+        runCatching { nativeUpdateNetwork(dnsServers.toTypedArray(), resetConnections) }
     }
 
     fun updateTailscale(
@@ -174,6 +175,7 @@ object NativeCore {
         magicDnsSuffix: String,
         peerHostsJson: String,
         routeViaProxyFallback: Boolean,
+        bridgeToken: String = "",
     ) {
         if (!isLoaded) return
         runCatching {
@@ -185,6 +187,7 @@ object NativeCore {
                 magicDnsSuffix,
                 peerHostsJson,
                 routeViaProxyFallback,
+                bridgeToken,
             )
         }
     }

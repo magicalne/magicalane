@@ -506,13 +506,23 @@ pub fn encode_mgl(bundle: &PortableBundle) -> Result<Vec<u8>> {
     Ok(enc.finish()?)
 }
 
+/// Maximum encoded or decompressed `.mgl` bundle size (8 MiB).
+pub const MAX_BUNDLE_BYTES: usize = 8 * 1024 * 1024;
+
 /// Decode gzipped JSON `.mgl` bytes (or plain JSON bundle) into a `PortableBundle`.
 pub fn decode_mgl(bytes: &[u8]) -> Result<PortableBundle> {
+    if bytes.len() > MAX_BUNDLE_BYTES {
+        bail!("bundle exceeds maximum size ({MAX_BUNDLE_BYTES} bytes)");
+    }
     let json_bytes = if bytes.starts_with(&[0x1f, 0x8b]) {
-        let mut dec = GzDecoder::new(bytes);
+        let dec = GzDecoder::new(bytes);
         let mut out = Vec::new();
-        dec.read_to_end(&mut out)
+        dec.take((MAX_BUNDLE_BYTES + 1) as u64)
+            .read_to_end(&mut out)
             .context("invalid gzip in .mgl bundle")?;
+        if out.len() > MAX_BUNDLE_BYTES {
+            bail!("decompressed .mgl bundle exceeds maximum size ({MAX_BUNDLE_BYTES} bytes)");
+        }
         out
     } else {
         bytes.to_vec()
@@ -770,10 +780,21 @@ pub async fn serve_ephemeral_share(config_path: &Path, offline_qr: bool) -> Resu
             println!("  http://{ip}:{port}{req_path}");
         }
     }
+    println!(
+        "NOTE: --share serves config (including proxy password) over unencrypted LAN/Tailscale HTTP."
+    );
+    println!("      Use --qr-offline or --export on untrusted networks.");
     println!("Waiting up to 5 minutes for download (one-time token, Ctrl+C to cancel)...");
 
     let deadline = tokio::time::sleep(std::time::Duration::from_secs(300));
     tokio::pin!(deadline);
+
+    let mgl_bytes = std::sync::Arc::new(mgl_bytes);
+    let req_path = std::sync::Arc::new(req_path);
+    let bundle_name = std::sync::Arc::new(sanitize_filename(&bundle.name, "profile"));
+    let delivered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let done_notify = std::sync::Arc::new(tokio::sync::Notify::new());
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(16));
 
     loop {
         tokio::select! {
@@ -781,41 +802,70 @@ pub async fn serve_ephemeral_share(config_path: &Path, offline_qr: bool) -> Resu
                 println!("Share session timed out.");
                 return Ok(());
             }
+            _ = done_notify.notified() => {
+                return Ok(());
+            }
             accepted = listener.accept() => {
                 let (mut stream, peer) = accepted?;
-                let mut buf = vec![0u8; 4096];
-                let n = tokio::time::timeout(std::time::Duration::from_secs(5), stream.read(&mut buf))
+                let Ok(permit) = sem.clone().try_acquire_owned() else {
+                    drop(stream);
+                    continue;
+                };
+                let mgl = mgl_bytes.clone();
+                let rpath = req_path.clone();
+                let bname = bundle_name.clone();
+                let delivered = delivered.clone();
+                let done_notify = done_notify.clone();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let mut buf = vec![0u8; 4096];
+                    let n = tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        stream.read(&mut buf),
+                    )
                     .await
                     .unwrap_or(Ok(0))
                     .unwrap_or(0);
-                if n == 0 {
-                    continue;
-                }
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let first_line = req.lines().next().unwrap_or("");
-                let mut parts = first_line.split_whitespace();
-                let method = parts.next().unwrap_or("");
-                let path = parts.next().unwrap_or("");
-                if (method == "GET" || method == "HEAD") && path == req_path {
-                    let header = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/gzip\r\nContent-Disposition: attachment; filename=\"{}.mgl\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        sanitize_filename(&bundle.name, "profile"),
-                        mgl_bytes.len()
-                    );
-                    let _ = stream.write_all(header.as_bytes()).await;
-                    if method == "GET" {
-                        let _ = stream.write_all(&mgl_bytes).await;
+                    if n == 0 {
+                        return;
                     }
-                    let _ = stream.flush().await;
-                    if method == "GET" {
-                        println!("Delivered bundle to {peer}. Done.");
-                        return Ok(());
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let mut parts = first_line.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("");
+                    if (method == "GET" || method == "HEAD")
+                        && path == rpath.as_str()
+                        && !delivered.load(std::sync::atomic::Ordering::SeqCst)
+                    {
+                        if method == "GET"
+                            && delivered.swap(true, std::sync::atomic::Ordering::SeqCst)
+                        {
+                            let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found";
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                            let _ = stream.flush().await;
+                            return;
+                        }
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/gzip\r\nContent-Disposition: attachment; filename=\"{}.mgl\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            bname,
+                            mgl.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes()).await;
+                        if method == "GET" {
+                            let _ = stream.write_all(&mgl).await;
+                        }
+                        let _ = stream.flush().await;
+                        if method == "GET" {
+                            println!("Delivered bundle to {peer}. Done.");
+                            done_notify.notify_one();
+                        }
+                    } else {
+                        let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found";
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        let _ = stream.flush().await;
                     }
-                } else {
-                    let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found";
-                    let _ = stream.write_all(resp.as_bytes()).await;
-                    let _ = stream.flush().await;
-                }
+                });
             }
         }
     }
@@ -905,5 +955,16 @@ mod tests {
                 .unwrap();
         assert!(!qr.is_empty());
         assert!(qr.contains('\n'));
+    }
+
+    #[test]
+    fn decode_mgl_rejects_gzip_bomb() {
+        let big = vec![b'A'; MAX_BUNDLE_BYTES + 1024];
+        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(&big).unwrap();
+        let compressed = enc.finish().unwrap();
+        assert!(compressed.len() < MAX_BUNDLE_BYTES);
+        let err = decode_mgl(&compressed);
+        assert!(err.is_err(), "oversized gzip payload must be rejected");
     }
 }

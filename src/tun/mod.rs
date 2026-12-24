@@ -84,6 +84,8 @@ pub struct TailscaleBridgeState {
     pub socks_port: u16,
     pub udp_port: u16,
     pub dns_port: u16,
+    /// Per-session random token authenticating loopback SOCKS5/UDP calls to `tsnet`.
+    pub bridge_token: Option<String>,
     pub extra_subnets: IpRanges,
     pub magic_dns_suffix: Option<String>,
     pub peer_hosts: HashSet<String>,
@@ -547,6 +549,8 @@ struct UdpFlow {
     handle: SocketHandle,
     /// datagrams from the app -> relay task (`None` for DNS-only flows)
     to_relay: Option<mpsc::Sender<Vec<u8>>>,
+    /// persistent sender cloned for concurrent async DNS replies on this 4-tuple
+    from_relay_tx: Option<mpsc::Sender<(SocketAddr, Vec<u8>)>>,
     /// datagrams from the relay -> stack
     from_relay: mpsc::Receiver<(SocketAddr, Vec<u8>)>,
     last_seen: Instant,
@@ -654,16 +658,25 @@ pub async fn serve_fd(
                     Ok(g) => g,
                     Err(e) => return Err(anyhow::anyhow!("tun fd: {}", e)),
                 };
+                let mut hit_would_block = false;
                 loop {
                     let n = unsafe {
                         libc::read(fd, read_buf.as_mut_ptr() as *mut libc::c_void, read_buf.len())
                     };
-                    if n <= 0 {
-                        if n == 0 {
-                            info!("tun: fd reached EOF");
-                            return Ok(());
+                    if n == 0 {
+                        info!("tun: fd reached EOF");
+                        return Ok(());
+                    }
+                    if n < 0 {
+                        let err = io::Error::last_os_error();
+                        match err.kind() {
+                            io::ErrorKind::WouldBlock => {
+                                hit_would_block = true;
+                                break;
+                            }
+                            io::ErrorKind::Interrupted => continue,
+                            _ => return Err(anyhow::anyhow!("tun read failed: {err}")),
                         }
-                        break;
                     }
                     let slice = &read_buf[..n as usize];
                     #[cfg(target_os = "macos")]
@@ -677,7 +690,11 @@ pub async fn serve_fd(
                         break;
                     }
                 }
-                guard.clear_ready();
+                if hit_would_block {
+                    guard.clear_ready();
+                } else {
+                    guard.retain_ready();
+                }
             }
             _ = tx_wake.notified() => {}
             _ = tokio::time::sleep(poll_wait) => {}
@@ -1037,6 +1054,7 @@ fn dispatch_ingress(
                     &key,
                     dst,
                     Some(to_relay_tx),
+                    None,
                     from_relay_rx,
                 );
             }
@@ -1109,8 +1127,8 @@ fn handle_dns_udp(
 
     if let Some(resp) = sync_reply {
         if !udp_flows.contains_key(&key) {
-            let (_tx, rx) = mpsc::channel(1);
-            ensure_udp_flow(sockets, udp_flows, &key, dst, None, rx);
+            let (tx, rx) = mpsc::channel(32);
+            ensure_udp_flow(sockets, udp_flows, &key, dst, None, Some(tx), rx);
         }
         if let Some(f) = udp_flows.get_mut(&key) {
             let sock = sockets.get_mut::<UdpSocket>(f.handle);
@@ -1124,13 +1142,22 @@ fn handle_dns_udp(
     }
 
     // Async DNS resolution (Tailscale MagicDNS, tunnel DNS, fakeip_filter, or non-A/AAAA).
-    let (async_tx, async_rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(8);
-    if !udp_flows.contains_key(&key) {
-        ensure_udp_flow(sockets, udp_flows, &key, dst, None, async_rx);
-    } else if let Some(f) = udp_flows.get_mut(&key) {
-        f.from_relay = async_rx;
+    // Reuse a single persistent channel per 4-tuple so parallel A/AAAA queries never drop replies.
+    let async_tx = if let Some(f) = udp_flows.get_mut(&key) {
         f.last_seen = Instant::now();
-    }
+        if let Some(tx) = &f.from_relay_tx {
+            tx.clone()
+        } else {
+            let (tx, rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(32);
+            f.from_relay = rx;
+            f.from_relay_tx = Some(tx.clone());
+            tx
+        }
+    } else {
+        let (tx, rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(32);
+        ensure_udp_flow(sockets, udp_flows, &key, dst, None, Some(tx.clone()), rx);
+        tx
+    };
     let query = payload.to_vec();
     let dst_ip = dst.ip();
     let router = router.clone();
@@ -1279,6 +1306,7 @@ fn ensure_udp_flow(
     key: &FlowKey,
     bind_dst: SocketAddr,
     to_relay: Option<mpsc::Sender<Vec<u8>>>,
+    from_relay_tx: Option<mpsc::Sender<(SocketAddr, Vec<u8>)>>,
     from_relay: mpsc::Receiver<(SocketAddr, Vec<u8>)>,
 ) {
     if udp_flows.contains_key(key) {
@@ -1297,15 +1325,20 @@ fn ensure_udp_flow(
         UdpFlow {
             handle,
             to_relay,
+            from_relay_tx,
             from_relay,
             last_seen: Instant::now(),
         },
     );
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum RouteTarget {
-    TailscaleBridge { socks_port: u16, udp_port: u16 },
+    TailscaleBridge {
+        socks_port: u16,
+        udp_port: u16,
+        bridge_token: Option<String>,
+    },
     Tunnel,
     Direct,
 }
@@ -1321,14 +1354,20 @@ fn classify_dst(
     RouteTarget,
 ) {
     let maybe_domain = router.fake_map.lookup(dst.ip());
-    let (socks_port, udp_port, is_ts, ts_proxy_fb) = {
+    let (socks_port, udp_port, bridge_token, is_ts, ts_proxy_fb) = {
         let ts = tailscale.read().unwrap();
         let hit = ts.is_tailnet_ip(dst.ip())
             || maybe_domain
                 .as_deref()
                 .map(|d| ts.is_tailnet_domain(d))
                 .unwrap_or(false);
-        (ts.socks_port, ts.udp_port, hit, ts.route_via_proxy_fallback)
+        (
+            ts.socks_port,
+            ts.udp_port,
+            ts.bridge_token.clone(),
+            hit,
+            ts.route_via_proxy_fallback,
+        )
     };
     let addr = match &maybe_domain {
         Some(domain) => {
@@ -1344,6 +1383,7 @@ fn classify_dst(
                 RouteTarget::TailscaleBridge {
                     socks_port,
                     udp_port,
+                    bridge_token,
                 },
             );
         }
@@ -1367,30 +1407,84 @@ fn classify_dst(
     (addr, decision, target)
 }
 
-async fn dial_local_socks5(socks_port: u16, dst: SocketAddr) -> io::Result<TcpStream> {
+pub async fn dial_local_socks5(
+    socks_port: u16,
+    addr: &crate::socks5::proto::Addr,
+    bridge_token: Option<&str>,
+) -> io::Result<TcpStream> {
     let mut s = TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], socks_port))).await?;
     let _ = s.set_nodelay(true);
-    s.write_all(&[0x05, 0x01, 0x00]).await?;
-    let mut greet = [0u8; 2];
-    s.read_exact(&mut greet).await?;
-    if greet != [0x05, 0x00] {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "tailscale socks5 auth rejected",
-        ));
+    if let Some(tok) = bridge_token.filter(|t| !t.is_empty()) {
+        if tok.len() > 255 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "tailscale bridge token exceeds 255 bytes",
+            ));
+        }
+        s.write_all(&[0x05, 0x01, 0x02]).await?;
+        let mut greet = [0u8; 2];
+        s.read_exact(&mut greet).await?;
+        if greet != [0x05, 0x02] {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "tailscale socks5 auth method rejected",
+            ));
+        }
+        let user = b"mgl";
+        let mut auth = Vec::with_capacity(3 + user.len() + tok.len());
+        auth.push(0x01);
+        auth.push(user.len() as u8);
+        auth.extend_from_slice(user);
+        auth.push(tok.len() as u8);
+        auth.extend_from_slice(tok.as_bytes());
+        s.write_all(&auth).await?;
+        let mut aresp = [0u8; 2];
+        s.read_exact(&mut aresp).await?;
+        if aresp != [0x01, 0x00] {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "tailscale socks5 auth rejected",
+            ));
+        }
+    } else {
+        s.write_all(&[0x05, 0x01, 0x00]).await?;
+        let mut greet = [0u8; 2];
+        s.read_exact(&mut greet).await?;
+        if greet != [0x05, 0x00] {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "tailscale socks5 auth rejected",
+            ));
+        }
     }
     let mut req = vec![0x05, 0x01, 0x00];
-    match dst.ip() {
-        IpAddr::V4(v4) => {
-            req.push(0x01);
-            req.extend_from_slice(&v4.octets());
+    match addr {
+        crate::socks5::proto::Addr::SocketAddr(sa) => {
+            match sa.ip() {
+                IpAddr::V4(v4) => {
+                    req.push(0x01);
+                    req.extend_from_slice(&v4.octets());
+                }
+                IpAddr::V6(v6) => {
+                    req.push(0x04);
+                    req.extend_from_slice(&v6.octets());
+                }
+            }
+            req.extend_from_slice(&sa.port().to_be_bytes());
         }
-        IpAddr::V6(v6) => {
-            req.push(0x04);
-            req.extend_from_slice(&v6.octets());
+        crate::socks5::proto::Addr::DomainName(host, port) => {
+            if host.len() > 255 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "domain name exceeds 255 bytes",
+                ));
+            }
+            req.push(0x03);
+            req.push(host.len() as u8);
+            req.extend_from_slice(host);
+            req.extend_from_slice(&port.to_be_bytes());
         }
     }
-    req.extend_from_slice(&dst.port().to_be_bytes());
     s.write_all(&req).await?;
     let mut hdr = [0u8; 4];
     s.read_exact(&mut hdr).await?;
@@ -1434,18 +1528,20 @@ fn spawn_tcp_relay(
         let half_close = router.direct.relay_tuning().half_close_duration();
         let (addr, decision, target) = classify_dst(&router, dst, &tailscale, &routing_override);
         match target {
-            RouteTarget::TailscaleBridge { socks_port, .. } => {
-                match dial_local_socks5(socks_port, dst).await {
-                    Ok(remote) => {
-                        debug!("tun: relay {dst} via tailscale tsnet");
-                        let proxy = Proxy::new(stream, remote, bandwidth)
-                            .with_half_close_timeout(half_close)
-                            .with_label("tsnet");
-                        let _ = std::pin::pin!(proxy).await;
-                    }
-                    Err(e) => debug!("tun: relay {dst} tailscale failed: {e}"),
+            RouteTarget::TailscaleBridge {
+                socks_port,
+                bridge_token,
+                ..
+            } => match dial_local_socks5(socks_port, &addr, bridge_token.as_deref()).await {
+                Ok(remote) => {
+                    debug!("tun: relay {dst} via tailscale tsnet");
+                    let proxy = Proxy::new(stream, remote, bandwidth)
+                        .with_half_close_timeout(half_close)
+                        .with_label("tsnet");
+                    let _ = std::pin::pin!(proxy).await;
                 }
-            }
+                Err(e) => debug!("tun: relay {dst} tailscale failed: {e}"),
+            },
             RouteTarget::Tunnel => match pool.connect(decision.server.as_deref(), addr, None).await
             {
                 Ok(remote) => {
@@ -1536,16 +1632,22 @@ fn spawn_udp_relay(
                     }
                 }
             }
-            RouteTarget::TailscaleBridge { udp_port, .. } if udp_port != 0 => {
+            RouteTarget::TailscaleBridge {
+                udp_port,
+                bridge_token,
+                ..
+            } if udp_port != 0 => {
                 let Ok(mut stream) =
                     TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], udp_port))).await
                 else {
                     return;
                 };
-                let dst_s = dst.to_string();
-                let mut hello = Vec::with_capacity(2 + dst_s.len());
-                hello.put_u16(dst_s.len() as u16);
-                hello.extend_from_slice(dst_s.as_bytes());
+                let tok = bridge_token.unwrap_or_default();
+                let mut hello = Vec::with_capacity(4 + tok.len() + target_text.len());
+                hello.put_u16(tok.len() as u16);
+                hello.extend_from_slice(tok.as_bytes());
+                hello.put_u16(target_text.len() as u16);
+                hello.extend_from_slice(target_text.as_bytes());
                 if stream.write_all(&hello).await.is_err() {
                     return;
                 }
@@ -1865,5 +1967,63 @@ mod tests {
             libc::close(peer_fd);
             libc::close(tun_fd);
         }
+    }
+
+    #[tokio::test]
+    async fn dial_local_socks5_uses_auth_and_domain_atyp() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut greet = [0u8; 3];
+            s.read_exact(&mut greet).await.unwrap();
+            assert_eq!(greet, [0x05, 0x01, 0x02]);
+            s.write_all(&[0x05, 0x02]).await.unwrap();
+            let mut ahdr = [0u8; 2];
+            s.read_exact(&mut ahdr).await.unwrap();
+            assert_eq!(ahdr[0], 0x01);
+            let mut user = vec![0u8; ahdr[1] as usize];
+            s.read_exact(&mut user).await.unwrap();
+            let mut plen = [0u8; 1];
+            s.read_exact(&mut plen).await.unwrap();
+            let mut pass = vec![0u8; plen[0] as usize];
+            s.read_exact(&mut pass).await.unwrap();
+            assert_eq!(pass, b"secret-token");
+            s.write_all(&[0x01, 0x00]).await.unwrap();
+            let mut req = [0u8; 4];
+            s.read_exact(&mut req).await.unwrap();
+            assert_eq!(req[3], 0x03, "expected domain ATYP 0x03");
+            let mut dlen = [0u8; 1];
+            s.read_exact(&mut dlen).await.unwrap();
+            let mut dom = vec![0u8; dlen[0] as usize + 2];
+            s.read_exact(&mut dom).await.unwrap();
+            assert_eq!(&dom[..dlen[0] as usize], b"box.lab.ts.net");
+            assert_eq!(
+                u16::from_be_bytes([dom[dlen[0] as usize], dom[dlen[0] as usize + 1]]),
+                8080
+            );
+            s.write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                .await
+                .unwrap();
+        });
+        let addr = crate::socks5::proto::Addr::DomainName(b"box.lab.ts.net".to_vec(), 8080);
+        let _stream = dial_local_socks5(port, &addr, Some("secret-token"))
+            .await
+            .unwrap();
+        srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn udp_dns_shared_channel_preserves_concurrent_replies() {
+        let (tx, mut rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(8);
+        let src: SocketAddr = "198.18.255.254:55555".parse().unwrap();
+        let tx2 = tx.clone();
+        let h1 = tokio::spawn(async move { tx.send((src, vec![1])).await.unwrap() });
+        let h2 = tokio::spawn(async move { tx2.send((src, vec![2])).await.unwrap() });
+        h1.await.unwrap();
+        h2.await.unwrap();
+        let mut got = vec![rx.recv().await.unwrap().1[0], rx.recv().await.unwrap().1[0]];
+        got.sort();
+        assert_eq!(got, vec![1, 2]);
     }
 }

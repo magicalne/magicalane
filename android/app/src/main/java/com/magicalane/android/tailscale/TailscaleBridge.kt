@@ -23,6 +23,8 @@ object TailscaleBridge {
         }
     }
 
+    external fun nativeInitEnv(stateDir: String, cacheDir: String)
+
     external fun nativeStart(
         stateDir: String,
         cacheDir: String,
@@ -37,6 +39,11 @@ object TailscaleBridge {
     external fun nativeGetStatusJson(): String
     external fun nativeUpdateInterfaces(interfacesJson: String)
     external fun nativePingPeer(ip: String): String
+
+    fun initEnv(stateDir: String, cacheDir: String) {
+        if (!isLoaded) return
+        runCatching { nativeInitEnv(stateDir, cacheDir) }
+    }
 
     fun start(
         stateDir: String,

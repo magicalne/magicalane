@@ -21,13 +21,20 @@ import androidx.compose.material.icons.rounded.FolderCopy
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Hub
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.ui.unit.dp
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -156,6 +163,8 @@ private fun MagicalaneRoot(
     var isSyncing by remember { mutableStateOf(false) }
     var editingProfile by remember { mutableStateOf<Profile?>(null) }
     var attachCaProfile by remember { mutableStateOf<Profile?>(null) }
+    var pendingExternalUri by remember { mutableStateOf<Uri?>(null) }
+    var pendingExternalText by remember { mutableStateOf<String?>(null) }
 
     val activeProfile = remember(profiles, settings.activeProfileId) {
         profiles.firstOrNull { it.id == settings.activeProfileId } ?: profiles.firstOrNull()
@@ -266,26 +275,89 @@ private fun MagicalaneRoot(
 
     LaunchedEffect(pendingUri, pendingText) {
         if (pendingUri != null) {
-            val out = app.profileRepository.importFromUri(pendingUri)
-            if (out.ok && out.profile != null) {
-                app.settingsRepository.setActiveProfile(out.profile.id)
-                showMsg("Imported ${out.profile.name}")
-            } else if (out.ok && out.certificate != null) {
-                showMsg("Added CA cert ${out.certificate.name}")
-            } else {
-                showMsg("Import failed: ${out.error}")
-            }
+            pendingExternalUri = pendingUri
+            pendingExternalText = null
             onConsumePending()
         } else if (!pendingText.isNullOrBlank()) {
-            val out = app.profileRepository.importFromText(pendingText)
-            if (out.ok && out.profile != null) {
-                app.settingsRepository.setActiveProfile(out.profile.id)
-                showMsg("Imported ${out.profile.name}")
-            } else {
-                showMsg("Import failed: ${out.error}")
-            }
+            pendingExternalUri = null
+            pendingExternalText = pendingText
             onConsumePending()
         }
+    }
+
+    if (pendingExternalUri != null || pendingExternalText != null) {
+        val extUri = pendingExternalUri
+        val extText = pendingExternalText
+        val rawDesc = extUri?.toString() ?: extText.orEmpty()
+        val isHttp = rawDesc.contains("http://", ignoreCase = true)
+        val isSubscribe = rawDesc.startsWith("magicalane://subscribe?", ignoreCase = true)
+        AlertDialog(
+            onDismissRequest = {
+                pendingExternalUri = null
+                pendingExternalText = null
+            },
+            title = { Text(if (extUri != null) "Import from link?" else "Import shared config?") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Only import profiles from sources you trust. Importing will save this configuration and switch your active profile.",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    Text(
+                        rawDesc.take(240) + if (rawDesc.length > 240) "…" else "",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    if (isHttp) {
+                        Text(
+                            "Warning: This URL uses unencrypted HTTP.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
+                    if (isSubscribe) {
+                        Text(
+                            "Warning: This registers a recurring background sync URL.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    val u = extUri
+                    val t = extText
+                    pendingExternalUri = null
+                    pendingExternalText = null
+                    scope.launch {
+                        val out = if (u != null) {
+                            app.profileRepository.importFromUri(u)
+                        } else {
+                            app.profileRepository.importFromText(t.orEmpty())
+                        }
+                        when {
+                            out.ok && out.profile != null -> {
+                                app.settingsRepository.setActiveProfile(out.profile.id)
+                                showMsg("Imported ${out.profile.name}")
+                            }
+                            out.ok && out.certificate != null -> showMsg("Added CA cert ${out.certificate.name}")
+                            else -> showMsg("Import failed: ${out.error}")
+                        }
+                    }
+                }) {
+                    Text("Import")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    pendingExternalUri = null
+                    pendingExternalText = null
+                }) {
+                    Text("Cancel")
+                }
+            },
+        )
     }
 
     val tabs = listOf(Tab.Home, Tab.Profiles, Tab.Tailscale, Tab.Settings)

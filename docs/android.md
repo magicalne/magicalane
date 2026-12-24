@@ -55,14 +55,23 @@ Because Android only permits one active `VpnService` at a time, Magicalane ships
 
 `.github/workflows/release.yml` builds and uploads `magicalane-android.apk` + `magicalane-android.apk.sha256` on every `v*` tag.
 
-To sign releases with your own persistent keystore (recommended for seamless in-place APK upgrades across versions), add these repository Secrets:
+To keep consistent upgrade signatures across versions, `.github/workflows/release.yml` **requires** these four repository Secrets (the release job fails loudly if any are missing):
 
 - `ANDROID_KEYSTORE_BASE64`: base64-encoded `.jks`/`.keystore` file (`base64 -w0 release.jks`)
 - `ANDROID_KEYSTORE_PASSWORD`
 - `ANDROID_KEY_ALIAS`
 - `ANDROID_KEY_PASSWORD`
 
-If those secrets are not configured, the release job automatically falls back to generating a fresh release keystore so tagged releases always ship a directly installable signed APK.
+Generate a keystore once and upload the secrets:
+
+```sh
+keytool -genkeypair -v -keystore release.jks -alias magicalane \
+  -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Magicalane,O=Magicalane,C=US"
+gh secret set ANDROID_KEYSTORE_BASE64 < <(base64 -w0 release.jks)
+gh secret set ANDROID_KEYSTORE_PASSWORD
+gh secret set ANDROID_KEY_ALIAS --body magicalane
+gh secret set ANDROID_KEY_PASSWORD
+```
 
 ## Building Locally
 

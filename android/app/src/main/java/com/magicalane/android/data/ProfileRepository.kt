@@ -15,7 +15,10 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
+import java.io.InputStream
 import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.URLDecoder
@@ -249,8 +252,10 @@ class ProfileRepository(private val context: Context) {
             return@withContext importFromText(uri.toString())
         }
         val bytes = runCatching {
-            context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-        }.getOrNull() ?: return@withContext ImportOutcome(ok = false, error = "Could not read file")
+            context.contentResolver.openInputStream(uri)?.use { readBoundedBytes(it) }
+        }.getOrElse {
+            return@withContext ImportOutcome(ok = false, error = it.message ?: "Could not read file")
+        } ?: return@withContext ImportOutcome(ok = false, error = "Could not read file")
 
         val displayName = uri.lastPathSegment?.substringAfterLast('/')?.substringAfterLast(':') ?: "imported"
         when {
@@ -291,7 +296,14 @@ class ProfileRepository(private val context: Context) {
             if (!r.isSuccessful) {
                 return@withContext ImportOutcome(ok = false, error = "HTTP ${r.code}: ${r.message}")
             }
-            val bytes = r.body?.bytes() ?: return@withContext ImportOutcome(ok = false, error = "Empty response")
+            if (r.body?.contentLength()?.let { it > MAX_IMPORT_BYTES } == true) {
+                return@withContext ImportOutcome(ok = false, error = "Response exceeds 8 MB limit")
+            }
+            val bytes = runCatching {
+                r.body?.byteStream()?.use { readBoundedBytes(it) }
+            }.getOrElse {
+                return@withContext ImportOutcome(ok = false, error = it.message ?: "Response too large")
+            } ?: return@withContext ImportOutcome(ok = false, error = "Empty response")
             val etag = r.header("ETag")
             val derivedName = nameHint?.takeIf { it.isNotBlank() }
                 ?: url.substringAfterLast('/').substringBefore('?').removeSuffix(".mgl").removeSuffix(".toml")
@@ -347,7 +359,18 @@ class ProfileRepository(private val context: Context) {
                     addOrUpdateProfile(profile.copy(lastSyncError = msg))
                     return@withContext ImportOutcome(ok = false, error = msg)
                 }
-                val bytes = r.body?.bytes() ?: return@withContext ImportOutcome(ok = false, error = "Empty body")
+                if (r.body?.contentLength()?.let { it > MAX_IMPORT_BYTES } == true) {
+                    val msg = "Response exceeds 8 MB limit"
+                    addOrUpdateProfile(profile.copy(lastSyncError = msg))
+                    return@withContext ImportOutcome(ok = false, error = msg)
+                }
+                val bytes = runCatching {
+                    r.body?.byteStream()?.use { readBoundedBytes(it) }
+                }.getOrElse {
+                    val msg = it.message ?: "Response too large"
+                    addOrUpdateProfile(profile.copy(lastSyncError = msg))
+                    return@withContext ImportOutcome(ok = false, error = msg)
+                } ?: return@withContext ImportOutcome(ok = false, error = "Empty body")
                 val isMgl = (bytes.size >= 2 && bytes[0] == 0x1f.toByte() && bytes[1] == 0x8b.toByte()) ||
                     url.substringBefore('?').endsWith(".mgl", true) ||
                     bytes.decodeToString().trimStart().startsWith("{\"version\"")
@@ -424,6 +447,24 @@ class ProfileRepository(private val context: Context) {
     }
 
     internal companion object {
+        const val MAX_IMPORT_BYTES = 8 * 1024 * 1024
+
+        fun readBoundedBytes(stream: InputStream, maxBytes: Int = MAX_IMPORT_BYTES): ByteArray {
+            val out = ByteArrayOutputStream()
+            val buf = ByteArray(8192)
+            var total = 0
+            while (true) {
+                val n = stream.read(buf)
+                if (n < 0) break
+                total += n
+                if (total > maxBytes) {
+                    throw IOException("Input exceeds ${maxBytes / (1024 * 1024)} MB limit")
+                }
+                out.write(buf, 0, n)
+            }
+            return out.toByteArray()
+        }
+
         fun queryParam(uri: String, key: String): String? {
             val q = uri.substringAfter('?', "")
             if (q.isEmpty()) return null

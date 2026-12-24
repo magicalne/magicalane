@@ -1,10 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <network-security-config>
-    <!-- Allow cleartext HTTP for LAN/Tailscale config sync and local Headscale servers -->
+    <!-- Cleartext HTTP is permitted so LAN/Tailscale config sharing and local Headscale servers work;
+         external imports always require explicit user confirmation in MainActivity. Only system CAs are trusted. -->
     <base-config cleartextTrafficPermitted="true">
         <trust-anchors>
             <certificates src="system" />
-            <certificates src="user" />
         </trust-anchors>
     </base-config>
 </network-security-config>

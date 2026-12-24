@@ -1,6 +1,7 @@
 #include <jni.h>
 #include <stdlib.h>
 
+extern void tsnet_init_env(char* stateDir, char* cacheDir);
 extern char* tsnet_start(
     char* stateDir,
     char* cacheDir,
@@ -25,6 +26,45 @@ static jstring to_jstring_and_free(JNIEnv* env, char* s) {
     return res;
 }
 
+static const char* get_utf_safe(JNIEnv* env, jstring s, const char** raw_out) {
+    if (s == NULL) {
+        *raw_out = NULL;
+        return "";
+    }
+    const char* p = (*env)->GetStringUTFChars(env, s, NULL);
+    if (p == NULL) {
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+        }
+        *raw_out = NULL;
+        return "";
+    }
+    *raw_out = p;
+    return p;
+}
+
+static void release_utf_safe(JNIEnv* env, jstring s, const char* raw) {
+    if (s != NULL && raw != NULL) {
+        (*env)->ReleaseStringUTFChars(env, s, raw);
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_com_magicalane_android_tailscale_TailscaleBridge_nativeInitEnv(
+    JNIEnv* env,
+    jclass clazz,
+    jstring stateDir,
+    jstring cacheDir
+) {
+    const char* rawState = NULL;
+    const char* rawCache = NULL;
+    const char* cState = get_utf_safe(env, stateDir, &rawState);
+    const char* cCache = get_utf_safe(env, cacheDir, &rawCache);
+    tsnet_init_env((char*)cState, (char*)cCache);
+    release_utf_safe(env, stateDir, rawState);
+    release_utf_safe(env, cacheDir, rawCache);
+}
+
 JNIEXPORT jstring JNICALL
 Java_com_magicalane_android_tailscale_TailscaleBridge_nativeStart(
     JNIEnv* env,
@@ -36,11 +76,16 @@ Java_com_magicalane_android_tailscale_TailscaleBridge_nativeStart(
     jstring controlUrl,
     jboolean acceptSubnets
 ) {
-    const char* cState = (*env)->GetStringUTFChars(env, stateDir, NULL);
-    const char* cCache = (*env)->GetStringUTFChars(env, cacheDir, NULL);
-    const char* cHost = (*env)->GetStringUTFChars(env, hostname, NULL);
-    const char* cKey = (*env)->GetStringUTFChars(env, authKey, NULL);
-    const char* cCtrl = (*env)->GetStringUTFChars(env, controlUrl, NULL);
+    const char* rawState = NULL;
+    const char* rawCache = NULL;
+    const char* rawHost = NULL;
+    const char* rawKey = NULL;
+    const char* rawCtrl = NULL;
+    const char* cState = get_utf_safe(env, stateDir, &rawState);
+    const char* cCache = get_utf_safe(env, cacheDir, &rawCache);
+    const char* cHost = get_utf_safe(env, hostname, &rawHost);
+    const char* cKey = get_utf_safe(env, authKey, &rawKey);
+    const char* cCtrl = get_utf_safe(env, controlUrl, &rawCtrl);
 
     char* out = tsnet_start(
         (char*)cState,
@@ -51,11 +96,11 @@ Java_com_magicalane_android_tailscale_TailscaleBridge_nativeStart(
         acceptSubnets ? 1 : 0
     );
 
-    (*env)->ReleaseStringUTFChars(env, stateDir, cState);
-    (*env)->ReleaseStringUTFChars(env, cacheDir, cCache);
-    (*env)->ReleaseStringUTFChars(env, hostname, cHost);
-    (*env)->ReleaseStringUTFChars(env, authKey, cKey);
-    (*env)->ReleaseStringUTFChars(env, controlUrl, cCtrl);
+    release_utf_safe(env, stateDir, rawState);
+    release_utf_safe(env, cacheDir, rawCache);
+    release_utf_safe(env, hostname, rawHost);
+    release_utf_safe(env, authKey, rawKey);
+    release_utf_safe(env, controlUrl, rawCtrl);
 
     return to_jstring_and_free(env, out);
 }
@@ -81,9 +126,10 @@ Java_com_magicalane_android_tailscale_TailscaleBridge_nativeUpdateInterfaces(
     jclass clazz,
     jstring interfacesJson
 ) {
-    const char* cJson = (*env)->GetStringUTFChars(env, interfacesJson, NULL);
+    const char* rawJson = NULL;
+    const char* cJson = get_utf_safe(env, interfacesJson, &rawJson);
     tsnet_update_interfaces((char*)cJson);
-    (*env)->ReleaseStringUTFChars(env, interfacesJson, cJson);
+    release_utf_safe(env, interfacesJson, rawJson);
 }
 
 JNIEXPORT jstring JNICALL
@@ -92,8 +138,9 @@ Java_com_magicalane_android_tailscale_TailscaleBridge_nativePingPeer(
     jclass clazz,
     jstring ip
 ) {
-    const char* cIp = (*env)->GetStringUTFChars(env, ip, NULL);
+    const char* rawIp = NULL;
+    const char* cIp = get_utf_safe(env, ip, &rawIp);
     char* out = tsnet_ping_peer((char*)cIp);
-    (*env)->ReleaseStringUTFChars(env, ip, cIp);
+    release_utf_safe(env, ip, rawIp);
     return to_jstring_and_free(env, out);
 }

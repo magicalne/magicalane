@@ -109,25 +109,16 @@ jobs:
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          KS="$RUNNER_TEMP/magicalane-release.jks"
-          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
-            echo "Using repository release keystore secret"
-            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$KS"
-            echo "MAGICALANE_KEYSTORE_PATH=$KS" >> "$GITHUB_ENV"
-            echo "MAGICALANE_KEYSTORE_PASSWORD=$ANDROID_KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
-            echo "MAGICALANE_KEY_ALIAS=$ANDROID_KEY_ALIAS" >> "$GITHUB_ENV"
-            echo "MAGICALANE_KEY_PASSWORD=$ANDROID_KEY_PASSWORD" >> "$GITHUB_ENV"
-          else
-            echo "No keystore secret set; generating fallback release keystore so APK is directly installable"
-            PW="magicalane-release-$(head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n')"
-            keytool -genkeypair -v -keystore "$KS" -storepass "$PW" -keypass "$PW" \
-              -alias magicalane -keyalg RSA -keysize 2048 -validity 10000 \
-              -dname "CN=Magicalane,O=Magicalane,C=US"
-            echo "MAGICALANE_KEYSTORE_PATH=$KS" >> "$GITHUB_ENV"
-            echo "MAGICALANE_KEYSTORE_PASSWORD=$PW" >> "$GITHUB_ENV"
-            echo "MAGICALANE_KEY_ALIAS=magicalane" >> "$GITHUB_ENV"
-            echo "MAGICALANE_KEY_PASSWORD=$PW" >> "$GITHUB_ENV"
+          if [ -z "$ANDROID_KEYSTORE_BASE64" ] || [ -z "$ANDROID_KEYSTORE_PASSWORD" ] || [ -z "$ANDROID_KEY_ALIAS" ] || [ -z "$ANDROID_KEY_PASSWORD" ]; then
+            echo "::error::Missing required Android release signing secrets (ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD). Refusing to publish an APK signed with an ephemeral key."
+            exit 1
           fi
+          KS="$RUNNER_TEMP/magicalane-release.jks"
+          echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$KS"
+          echo "MAGICALANE_KEYSTORE_PATH=$KS" >> "$GITHUB_ENV"
+          echo "MAGICALANE_KEYSTORE_PASSWORD=$ANDROID_KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+          echo "MAGICALANE_KEY_ALIAS=$ANDROID_KEY_ALIAS" >> "$GITHUB_ENV"
+          echo "MAGICALANE_KEY_PASSWORD=$ANDROID_KEY_PASSWORD" >> "$GITHUB_ENV"
 
       - name: Build signed universal APK
         run: |
@@ -147,6 +138,11 @@ jobs:
           cp "$APK" "$OUT"
           "$ANDROID_SDK_ROOT/build-tools/35.0.0/apksigner" verify --verbose "$OUT"
           unzip -l "$OUT" | grep -E 'lib/(arm64-v8a|armeabi-v7a|x86_64)/(libmagicalane_android|libtsnet)\.so'
+          SO_COUNT="$(unzip -l "$OUT" | grep -Ec 'lib/(arm64-v8a|armeabi-v7a|x86_64)/(libmagicalane_android|libtsnet)\.so')"
+          if [ "$SO_COUNT" -ne 6 ]; then
+            echo "::error::Expected 6 native .so libraries (3 ABIs x 2 libs), found $SO_COUNT"
+            exit 1
+          fi
           cd "$(dirname "$OUT")"
           sha256sum magicalane-android.apk > magicalane-android.apk.sha256
 

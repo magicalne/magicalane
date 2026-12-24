@@ -7,7 +7,10 @@ import "C"
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -23,11 +26,12 @@ import (
 )
 
 type startResp struct {
-	Ok        bool   `json:"ok"`
-	SocksPort int    `json:"socksPort"`
-	UdpPort   int    `json:"udpPort"`
-	DnsPort   int    `json:"dnsPort"`
-	Error     string `json:"error,omitempty"`
+	Ok          bool   `json:"ok"`
+	SocksPort   int    `json:"socksPort"`
+	UdpPort     int    `json:"udpPort"`
+	DnsPort     int    `json:"dnsPort"`
+	BridgeToken string `json:"bridgeToken"`
+	Error       string `json:"error,omitempty"`
 }
 
 type peerDTO struct {
@@ -56,6 +60,7 @@ type statusDTO struct {
 	SocksPort       int       `json:"socksPort"`
 	UdpPort         int       `json:"udpPort"`
 	DnsPort         int       `json:"dnsPort"`
+	BridgeToken     string    `json:"bridgeToken"`
 	Error           string    `json:"error,omitempty"`
 }
 
@@ -67,6 +72,7 @@ type pingResp struct {
 }
 
 var (
+	envOnce       sync.Once
 	tsMu          sync.Mutex
 	activeSrv     *tsnet.Server
 	activeState   string
@@ -76,6 +82,7 @@ var (
 	socksPort     int
 	udpPort       int
 	dnsPort       int
+	bridgeToken   string
 	lastErr       string
 	lastStatus    *ipnstate.Status
 	watchCancel   context.CancelFunc
@@ -108,11 +115,31 @@ func stopLocked() {
 		closeDns = nil
 	}
 	socksPort, udpPort, dnsPort = 0, 0, 0
+	bridgeToken = ""
 	if activeSrv != nil {
 		_ = activeSrv.Close()
 		activeSrv = nil
 	}
 	lastStatus = nil
+}
+
+//export tsnet_init_env
+func tsnet_init_env(stateDirC *C.char, cacheDirC *C.char) {
+	stateDir := C.GoString(stateDirC)
+	cacheDir := C.GoString(cacheDirC)
+	envOnce.Do(func() {
+		if stateDir != "" {
+			_ = os.MkdirAll(stateDir, 0o700)
+			_ = os.Setenv("HOME", stateDir)
+		}
+		if cacheDir != "" {
+			_ = os.MkdirAll(cacheDir, 0o700)
+			_ = os.Setenv("TMPDIR", cacheDir)
+			_ = os.Setenv("XDG_CACHE_HOME", cacheDir)
+			_ = os.Setenv("TS_LOGS_DIR", cacheDir)
+		}
+		_ = os.Setenv("TS_NO_LOGS_NO_SUPPORT", "true")
+	})
 }
 
 //export tsnet_start
@@ -137,10 +164,12 @@ func tsnet_start(
 
 	_ = os.MkdirAll(stateDir, 0o700)
 	_ = os.MkdirAll(cacheDir, 0o700)
-	_ = os.Setenv("HOME", stateDir)
-	_ = os.Setenv("TMPDIR", cacheDir)
-	_ = os.Setenv("XDG_CACHE_HOME", cacheDir)
-	_ = os.Setenv("TS_NO_LOGS_NO_SUPPORT", "true")
+
+	var tokBytes [16]byte
+	if _, err := rand.Read(tokBytes[:]); err != nil {
+		return toCJSON(startResp{Ok: false, Error: "rand: " + err.Error()})
+	}
+	tok := hex.EncodeToString(tokBytes[:])
 
 	if hostname == "" {
 		hostname = "magicalane-android"
@@ -158,12 +187,12 @@ func tsnet_start(
 	lastErr = ""
 	acceptSubnets = wantSubnets
 
-	sp, cs, err := startSocks5Server(srv.Dial)
+	sp, cs, err := startSocks5Server(srv.Dial, tok)
 	if err != nil {
 		stopLocked()
 		return toCJSON(startResp{Ok: false, Error: "socks5: " + err.Error()})
 	}
-	up, cu, err := startFramedUdpServer(srv.Dial)
+	up, cu, err := startFramedUdpServer(srv.Dial, tok)
 	if err != nil {
 		cs()
 		stopLocked()
@@ -182,16 +211,28 @@ func tsnet_start(
 	}
 
 	socksPort, udpPort, dnsPort = sp, up, dp
+	bridgeToken = tok
 	closeSocks, closeUdp, closeDns = cs, cu, cd
 
 	ctx, cancel := context.WithCancel(context.Background())
 	watchCancel = cancel
 
 	go func(s *tsnet.Server, sub bool) {
+		defer func() {
+			if r := recover(); r != nil {
+				tsMu.Lock()
+				if activeSrv == s {
+					lastErr = fmt.Sprintf("tsnet panic: %v", r)
+					stopLocked()
+				}
+				tsMu.Unlock()
+			}
+		}()
 		if err := s.Start(); err != nil {
 			tsMu.Lock()
 			if activeSrv == s {
 				lastErr = err.Error()
+				stopLocked()
 			}
 			tsMu.Unlock()
 			return
@@ -201,6 +242,7 @@ func tsnet_start(
 			tsMu.Lock()
 			if activeSrv == s {
 				lastErr = err.Error()
+				stopLocked()
 			}
 			tsMu.Unlock()
 			return
@@ -242,10 +284,11 @@ func tsnet_start(
 	}(srv, wantSubnets)
 
 	return toCJSON(startResp{
-		Ok:        true,
-		SocksPort: sp,
-		UdpPort:   up,
-		DnsPort:   dp,
+		Ok:          true,
+		SocksPort:   sp,
+		UdpPort:     up,
+		DnsPort:     dp,
+		BridgeToken: tok,
 	})
 }
 
@@ -261,7 +304,6 @@ func tsnet_stop() C.int {
 func tsnet_logout() C.int {
 	tsMu.Lock()
 	srv := activeSrv
-	dir := activeState
 	tsMu.Unlock()
 	if srv != nil {
 		if lc, err := srv.LocalClient(); err == nil {
@@ -271,11 +313,12 @@ func tsnet_logout() C.int {
 		}
 	}
 	tsMu.Lock()
+	dir := activeState
 	stopLocked()
-	tsMu.Unlock()
 	if dir != "" {
 		_ = os.Remove(filepath.Join(dir, "tailscaled.state"))
 	}
+	tsMu.Unlock()
 	return 1
 }
 
@@ -285,27 +328,28 @@ func tsnet_status_json() *C.char {
 	srv := activeSrv
 	st := lastStatus
 	sp, up, dp := socksPort, udpPort, dnsPort
+	tok := bridgeToken
 	errStr := lastErr
 	tsMu.Unlock()
 
 	if srv == nil {
-		return toCJSON(statusDTO{BackendState: "Stopped", Error: errStr})
-	}
-	if st == nil {
-		if lc, err := srv.LocalClient(); err == nil {
-			ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
-			if fresh, err := lc.Status(ctx); err == nil {
-				st = fresh
-			}
-			cancel()
+		state := "Stopped"
+		if errStr != "" {
+			state = "Error"
 		}
+		return toCJSON(statusDTO{BackendState: state, Error: errStr})
 	}
 	if st == nil {
+		state := "Starting"
+		if errStr != "" {
+			state = "Error"
+		}
 		return toCJSON(statusDTO{
-			BackendState: "Starting",
+			BackendState: state,
 			SocksPort:    sp,
 			UdpPort:      up,
 			DnsPort:      dp,
+			BridgeToken:  tok,
 			Error:        errStr,
 		})
 	}
@@ -321,6 +365,7 @@ func tsnet_status_json() *C.char {
 		SocksPort:       sp,
 		UdpPort:         up,
 		DnsPort:         dp,
+		BridgeToken:     tok,
 		Error:           errStr,
 	}
 	if st.CurrentTailnet != nil {

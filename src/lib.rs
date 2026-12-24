@@ -180,22 +180,39 @@ pub fn build_root_store(
     ca_pem: Option<&str>,
 ) -> Result<rustls::RootCertStore> {
     let mut roots = rustls::RootCertStore::empty();
-    let mut loaded_custom = false;
+    let mut custom_requested = false;
     if let Some(pem) = ca_pem {
         if !pem.trim().is_empty() {
-            for cert in load_certs_from_pem(pem)? {
+            custom_requested = true;
+            let certs = load_certs_from_pem(pem)?;
+            if certs.is_empty() {
+                return Err(crate::error::Error::IoError(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "ca_pem contained no valid PEM certificates",
+                )));
+            }
+            for cert in certs {
                 roots.add(cert)?;
-                loaded_custom = true;
             }
         }
     }
     if let Some(path) = ca_path {
-        for cert in load_private_cert(path)? {
+        custom_requested = true;
+        let certs = load_private_cert(path)?;
+        if certs.is_empty() {
+            return Err(crate::error::Error::IoError(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "ca_path {} contained no valid PEM certificates",
+                    path.display()
+                ),
+            )));
+        }
+        for cert in certs {
             roots.add(cert)?;
-            loaded_custom = true;
         }
     }
-    if !loaded_custom {
+    if !custom_requested {
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     }
     Ok(roots)
@@ -216,5 +233,14 @@ mod cert_tests {
         assert_eq!(parsed.len(), 1);
         let custom_store = build_root_store(None, Some(&pem)).unwrap();
         assert_eq!(custom_store.len(), 1);
+    }
+
+    #[test]
+    fn build_root_store_rejects_invalid_custom_pem() {
+        let err = build_root_store(None, Some("not a valid certificate"));
+        assert!(
+            err.is_err(),
+            "malformed ca_pem must fail closed, not fall back to public roots"
+        );
     }
 }

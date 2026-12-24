@@ -2,18 +2,20 @@ package main
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/binary"
-	"fmt"
+	"errors"
 	"io"
 	"net"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 type dialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
 
-func startSocks5Server(dial dialFunc) (int, func(), error) {
+func startSocks5Server(dial dialFunc, authToken string) (int, func(), error) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return 0, nil, err
@@ -24,13 +26,13 @@ func startSocks5Server(dial dialFunc) (int, func(), error) {
 			if err != nil {
 				return
 			}
-			go handleSocks5Conn(conn, dial)
+			go handleSocks5Conn(conn, dial, authToken)
 		}
 	}()
 	return ln.Addr().(*net.TCPAddr).Port, func() { _ = ln.Close() }, nil
 }
 
-func handleSocks5Conn(c net.Conn, dial dialFunc) {
+func handleSocks5Conn(c net.Conn, dial dialFunc, authToken string) {
 	defer c.Close()
 	_ = c.SetDeadline(time.Now().Add(15 * time.Second))
 
@@ -42,9 +44,48 @@ func handleSocks5Conn(c net.Conn, dial dialFunc) {
 	if _, err := io.ReadFull(c, methods); err != nil {
 		return
 	}
-	// No auth required (loopback-only listener inside app sandbox).
-	if _, err := c.Write([]byte{0x05, 0x00}); err != nil {
-		return
+	if authToken != "" {
+		hasUserPass := false
+		for _, m := range methods {
+			if m == 0x02 {
+				hasUserPass = true
+				break
+			}
+		}
+		if !hasUserPass {
+			_, _ = c.Write([]byte{0x05, 0xFF})
+			return
+		}
+		if _, err := c.Write([]byte{0x05, 0x02}); err != nil {
+			return
+		}
+		var ahdr [2]byte
+		if _, err := io.ReadFull(c, ahdr[:]); err != nil || ahdr[0] != 0x01 {
+			return
+		}
+		user := make([]byte, int(ahdr[1]))
+		if _, err := io.ReadFull(c, user); err != nil {
+			return
+		}
+		var plen [1]byte
+		if _, err := io.ReadFull(c, plen[:]); err != nil {
+			return
+		}
+		pass := make([]byte, int(plen[0]))
+		if _, err := io.ReadFull(c, pass); err != nil {
+			return
+		}
+		if subtle.ConstantTimeCompare(pass, []byte(authToken)) != 1 {
+			_, _ = c.Write([]byte{0x01, 0x01})
+			return
+		}
+		if _, err := c.Write([]byte{0x01, 0x00}); err != nil {
+			return
+		}
+	} else {
+		if _, err := c.Write([]byte{0x05, 0x00}); err != nil {
+			return
+		}
 	}
 
 	var req [4]byte
@@ -119,9 +160,9 @@ func handleSocks5Conn(c net.Conn, dial dialFunc) {
 	wg.Wait()
 }
 
-// startFramedUdpServer speaks the same [u16 len][dst] hello + [u16 len][dgram]
-// framing used by Magicalane's Rust TUN UDP relay.
-func startFramedUdpServer(dial dialFunc) (int, func(), error) {
+// startFramedUdpServer speaks [u16 tok_len][token][u16 len][dst] hello +
+// [u16 len][dgram] framing for Magicalane's Rust TUN UDP relay.
+func startFramedUdpServer(dial dialFunc, authToken string) (int, func(), error) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return 0, nil, err
@@ -132,15 +173,34 @@ func startFramedUdpServer(dial dialFunc) (int, func(), error) {
 			if err != nil {
 				return
 			}
-			go handleFramedUdpConn(conn, dial)
+			go handleFramedUdpConn(conn, dial, authToken)
 		}
 	}()
 	return ln.Addr().(*net.TCPAddr).Port, func() { _ = ln.Close() }, nil
 }
 
-func handleFramedUdpConn(c net.Conn, dial dialFunc) {
+func handleFramedUdpConn(c net.Conn, dial dialFunc, authToken string) {
 	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+
 	var lenBuf [2]byte
+	if _, err := io.ReadFull(c, lenBuf[:]); err != nil {
+		return
+	}
+	tokLen := int(binary.BigEndian.Uint16(lenBuf[:]))
+	if tokLen > 256 {
+		return
+	}
+	tokBytes := make([]byte, tokLen)
+	if tokLen > 0 {
+		if _, err := io.ReadFull(c, tokBytes); err != nil {
+			return
+		}
+	}
+	if authToken != "" && subtle.ConstantTimeCompare(tokBytes, []byte(authToken)) != 1 {
+		return
+	}
+
 	if _, err := io.ReadFull(c, lenBuf[:]); err != nil {
 		return
 	}
@@ -152,6 +212,8 @@ func handleFramedUdpConn(c net.Conn, dial dialFunc) {
 	if _, err := io.ReadFull(c, dstBytes); err != nil {
 		return
 	}
+	_ = c.SetDeadline(time.Time{})
+
 	target := string(dstBytes)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	remote, err := dial(ctx, "udp", target)
@@ -160,6 +222,9 @@ func handleFramedUdpConn(c net.Conn, dial dialFunc) {
 		return
 	}
 	defer remote.Close()
+
+	var lastActivity atomic.Int64
+	lastActivity.Store(time.Now().UnixNano())
 
 	done := make(chan struct{}, 2)
 	go func() {
@@ -176,6 +241,7 @@ func handleFramedUdpConn(c net.Conn, dial dialFunc) {
 			if _, err := remote.Write(buf[:n]); err != nil {
 				break
 			}
+			lastActivity.Store(time.Now().UnixNano())
 		}
 		done <- struct{}{}
 	}()
@@ -183,11 +249,18 @@ func handleFramedUdpConn(c net.Conn, dial dialFunc) {
 		buf := make([]byte, 65536)
 		var hdr [2]byte
 		for {
-			_ = remote.SetReadDeadline(time.Now().Add(45 * time.Second))
+			_ = remote.SetReadDeadline(time.Now().Add(15 * time.Second))
 			n, err := remote.Read(buf)
 			if err != nil {
+				var ne net.Error
+				if errors.As(err, &ne) && ne.Timeout() {
+					if time.Since(time.Unix(0, lastActivity.Load())) <= 60*time.Second {
+						continue
+					}
+				}
 				break
 			}
+			lastActivity.Store(time.Now().UnixNano())
 			if n > 65535 {
 				continue
 			}
@@ -202,5 +275,4 @@ func handleFramedUdpConn(c net.Conn, dial dialFunc) {
 		done <- struct{}{}
 	}()
 	<-done
-	_ = fmt.Sprintf("")
 }

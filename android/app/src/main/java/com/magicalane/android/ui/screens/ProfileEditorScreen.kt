@@ -78,15 +78,16 @@ fun ProfileEditorScreen(
     val validation = remember(tomlText) { NativeCore.validateConfig(tomlText) }
 
     fun applyVisualToToml() {
-        var updated = tomlText
-        updated = replaceOrKeep(updated, """(?m)^(password\s*=\s*)"[^"]*"""" , """$1"${password.replace("\"", "")}"""")
-        updated = replaceInProxy(updated, "host", "\"${host.trim()}\"")
-        updated = replaceInProxy(updated, "port", port.filter { it.isDigit() }.ifBlank { "4433" })
-        updated = replaceInProxy(updated, "protocol", "\"$protocol\"")
-        updated = replaceOrKeep(updated, """(socks5_port\s*=\s*)\d+""", "$1${socksPort.filter { it.isDigit() }.ifBlank { "1080" }}")
-        updated = replaceOrKeep(updated, """(dns_mode\s*=\s*)"[^"]+"""", "$1\"$dnsMode\"")
-        updated = replaceOrKeep(updated, """(congestion\s*=\s*)"[^"]+"""", "$1\"$congestion\"")
-        tomlText = updated
+        tomlText = applyVisualEditsToToml(
+            tomlText = tomlText,
+            password = password,
+            host = host,
+            port = port,
+            protocol = protocol,
+            socksPort = socksPort,
+            dnsMode = dnsMode,
+            congestion = congestion,
+        )
     }
 
     LaunchedEffect(selectedTab) {
@@ -320,16 +321,43 @@ fun ProfileEditorScreen(
     }
 }
 
+internal fun applyVisualEditsToToml(
+    tomlText: String,
+    password: String,
+    host: String,
+    port: String,
+    protocol: String,
+    socksPort: String,
+    dnsMode: String,
+    congestion: String,
+): String {
+    var updated = tomlText
+    updated = replaceGroup1Prefix(updated, """(?m)^(password\s*=\s*)"(?:\\.|[^"\\])*"""", "\"${tomlEscape(password)}\"")
+    updated = replaceInProxy(updated, "host", "\"${tomlEscape(host.trim())}\"")
+    updated = replaceInProxy(updated, "port", port.filter { it.isDigit() }.ifBlank { "4433" })
+    updated = replaceInProxy(updated, "protocol", "\"${tomlEscape(protocol)}\"")
+    updated = replaceGroup1Prefix(updated, """(socks5_port\s*=\s*)\d+""", socksPort.filter { it.isDigit() }.ifBlank { "1080" })
+    updated = replaceGroup1Prefix(updated, """(dns_mode\s*=\s*)"[^"]+"""", "\"${tomlEscape(dnsMode)}\"")
+    updated = replaceGroup1Prefix(updated, """(congestion\s*=\s*)"[^"]+"""", "\"${tomlEscape(congestion)}\"")
+    return updated
+}
+
+private fun tomlEscape(raw: String): String =
+    raw.replace("\\", "\\\\").replace("\"", "\\\"")
+
 private fun extractRegex(text: String, pattern: String): String? =
     Regex(pattern).find(text)?.groupValues?.getOrNull(1)
 
-private fun replaceOrKeep(text: String, pattern: String, replacement: String): String =
-    Regex(pattern).replaceFirst(text, replacement)
+private fun replaceGroup1Prefix(text: String, pattern: String, valueLiteral: String): String {
+    val match = Regex(pattern).find(text) ?: return text
+    return text.replaceRange(match.range, match.groupValues[1] + valueLiteral)
+}
 
 private fun replaceInProxy(text: String, field: String, valueLiteral: String): String {
-    val fieldRe = Regex("""(proxy\s*=\s*\{[^}]*\b$field\s*=\s*)("[^"]*"|\d+)""")
-    if (fieldRe.containsMatchIn(text)) {
-        return fieldRe.replaceFirst(text, "$1$valueLiteral")
+    val fieldRe = Regex("""(proxy\s*=\s*\{[^}]*\b$field\s*=\s*)("(?:\\.|[^"\\])*"|\d+)""")
+    val fieldMatch = fieldRe.find(text)
+    if (fieldMatch != null) {
+        return text.replaceRange(fieldMatch.range, fieldMatch.groupValues[1] + valueLiteral)
     }
     val proxyRe = Regex("""(proxy\s*=\s*\{)([^}]*)(\})""")
     val match = proxyRe.find(text) ?: return text

@@ -7,6 +7,11 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
@@ -18,6 +23,7 @@ import com.magicalane.android.core.NativeCore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 
 /**
@@ -33,6 +39,11 @@ class MagicalaneProxyService : Service() {
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var lastNetwork: Network? = null
+    private var lastDns: List<String> = emptyList()
+    @Volatile
+    private var stopping = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -50,7 +61,10 @@ class MagicalaneProxyService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
+            if (stopping) return START_NOT_STICKY
+            stopping = true
             VpnStateManager.setStopping()
+            unregisterNetworkCallback()
             scope.launch {
                 NativeCore.stop()
                 VpnStateManager.setDisconnected()
@@ -60,6 +74,7 @@ class MagicalaneProxyService : Service() {
             return START_NOT_STICKY
         }
 
+        stopping = false
         startForegroundCompat(buildNotification("Local Proxy", "Starting SOCKS5/HTTP listener…"))
         val profileId = intent?.getStringExtra(EXTRA_PROFILE_ID)
         scope.launch {
@@ -69,11 +84,15 @@ class MagicalaneProxyService : Service() {
                 ?: app.profileRepository.ensureDefaultProfile()
             if (profile == null) {
                 VpnStateManager.setError("No profile configured.")
+                stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
                 return@launch
             }
+            // Ensure VPN service is stopped before starting Local Proxy mode.
+            stopService(Intent(this@MagicalaneProxyService, MagicalaneVpnService::class.java))
             VpnStateManager.setConnecting(ConnectionMode.LOCAL_PROXY, profile.id, profile.name)
             val dns = NetworkUtils.activeDnsServers(this@MagicalaneProxyService)
+            lastDns = dns
             val resp = NativeCore.startLocalProxy(
                 tomlText = profile.toml,
                 dataDir = profile.dataDir,
@@ -89,12 +108,63 @@ class MagicalaneProxyService : Service() {
                 return@launch
             }
             VpnStateManager.setConnected(ConnectionMode.LOCAL_PROXY, profile.id, profile.name, resp.socksPort)
-            VpnStateManager.ensurePolling { settings.tailscaleProxyFallback }
+            VpnStateManager.ensurePolling { VpnStateManager.routeViaProxyFallback }
+            registerNetworkCallback()
             val nm = getSystemService(NotificationManager::class.java)
             val bind = if (settings.allowLan) "0.0.0.0" else "127.0.0.1"
             nm.notify(NOTIF_ID, buildNotification("Local Proxy • ${profile.name}", "SOCKS5/HTTP on $bind:${resp.socksPort}"))
         }
         return START_STICKY
+    }
+
+    override fun onDestroy() {
+        unregisterNetworkCallback()
+        if (!stopping && VpnStateManager.state.value.mode == ConnectionMode.LOCAL_PROXY &&
+            VpnStateManager.state.value.phase in setOf(TunnelPhase.CONNECTED, TunnelPhase.CONNECTING)
+        ) {
+            NativeCore.stop()
+            VpnStateManager.setDisconnected()
+        }
+        scope.cancel()
+        super.onDestroy()
+    }
+
+    private fun registerNetworkCallback() {
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return
+        unregisterNetworkCallback()
+        val req = NetworkRequest.Builder()
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            .build()
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                if (lastNetwork != null && lastNetwork != network) {
+                    val dns = NetworkUtils.activeDnsServers(this@MagicalaneProxyService)
+                    lastDns = dns
+                    NativeCore.updateNetwork(dns, resetConnections = true)
+                }
+                lastNetwork = network
+            }
+
+            override fun onLinkPropertiesChanged(network: Network, lp: LinkProperties) {
+                if (network != lastNetwork) return
+                val dns = lp.dnsServers
+                    .mapNotNull { it.hostAddress }
+                    .filterNot { it.startsWith("198.18.255.") }
+                if (dns.isNotEmpty() && dns != lastDns) {
+                    lastDns = dns
+                    NativeCore.updateNetwork(dns, resetConnections = false)
+                }
+            }
+        }
+        networkCallback = cb
+        runCatching { cm.registerNetworkCallback(req, cb) }
+    }
+
+    private fun unregisterNetworkCallback() {
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return
+        networkCallback?.let { runCatching { cm.unregisterNetworkCallback(it) } }
+        networkCallback = null
     }
 
     private fun startForegroundCompat(notification: Notification) {

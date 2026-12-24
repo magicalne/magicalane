@@ -17,6 +17,7 @@ jobs:
         with:
           components: rustfmt
       - run: cargo fmt --all -- --check
+      - run: cargo fmt --manifest-path android/rust/Cargo.toml -- --check
 
   test:
     name: ${{ matrix.os }} (${{ matrix.target }})
@@ -62,7 +63,8 @@ jobs:
           packages: 'platform-tools platforms;android-35 build-tools;35.0.0 ndk;27.2.12479018'
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-linux-android,x86_64-linux-android
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+          components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: android/rust
@@ -71,11 +73,13 @@ jobs:
         with:
           go-version-file: android/tailscale/go.mod
           cache-dependency-path: android/tailscale/go.sum
-      - name: Build native JNI libs (arm64-v8a + x86_64)
+      - name: Clippy (android/rust)
+        run: cargo clippy --manifest-path android/rust/Cargo.toml -- -D warnings
+      - name: Build native JNI libs (arm64-v8a + armeabi-v7a + x86_64)
         env:
           GOTOOLCHAIN: auto
         run: |
           export ANDROID_NDK_HOME="$ANDROID_SDK_ROOT/ndk/27.2.12479018"
-          ./android/scripts/build-native.sh --abis arm64-v8a,x86_64
+          ./android/scripts/build-native.sh --abis arm64-v8a,armeabi-v7a,x86_64
       - name: Unit tests & debug APK
         run: cd android && ./gradlew :app:testDebugUnitTest :app:assembleDebug --no-daemon

@@ -397,27 +397,30 @@ class ProfileRepository(private val context: Context) {
                     }
                     warnings = v.warnings
                 }
+                val isUnchanged = newToml == profile.toml
                 val updated = profile.copy(
                     toml = newToml,
                     etag = r.header("ETag") ?: profile.etag,
                     lastSyncedAt = System.currentTimeMillis(),
                     lastSyncError = null,
-                    updatedAt = System.currentTimeMillis(),
+                    updatedAt = if (isUnchanged) profile.updatedAt else System.currentTimeMillis(),
                 )
                 addOrUpdateProfile(updated)
-                ImportOutcome(ok = true, profile = updated, warnings = warnings)
+                ImportOutcome(ok = true, profile = updated, warnings = warnings, unchanged = isUnchanged)
             }
         }
 
     /** Apply optional `[tailscale]` settings declared in `toml` if valid and present. */
-    suspend fun applyTailscaleFromToml(toml: String, settings: SettingsRepository): Boolean {
-        val v = NativeCore.validateConfig(toml)
-        if (v.ok && v.tailscale != null) {
-            settings.applyProfileTailscale(v.tailscale)
-            return true
+    suspend fun applyTailscaleFromToml(toml: String, settings: SettingsRepository): Boolean =
+        withContext(Dispatchers.IO) {
+            val v = NativeCore.validateConfig(toml)
+            if (v.ok && v.tailscale != null) {
+                settings.applyProfileTailscale(v.tailscale)
+                true
+            } else {
+                false
+            }
         }
-        return false
-    }
 
     suspend fun syncAll(
         localProxyPort: Int? = null,

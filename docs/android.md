@@ -64,7 +64,7 @@ magic_dns = true
 # auth_key = "hskey-..."   # optional; omit hostname so each device keeps its own name
 ```
 
-On HTTP `304 Not Modified` syncs, existing local Tailscale settings are left untouched. Blank or omitted `auth_key`/`hostname` fields preserve the device's existing values.
+On HTTP `304 Not Modified` syncs — or HTTP `200 OK` responses whose normalized TOML body is identical to the stored profile — existing local Tailscale settings are left untouched. Blank or omitted `auth_key`/`hostname` fields preserve the device's existing values; omitted fields also keep prior values across profile switches, so set `control_url = ""` explicitly if a profile needs to switch back from Headscale to official Tailscale.
 
 ## Release Signing (GitHub Actions)
 

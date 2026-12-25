@@ -191,14 +191,33 @@ class SettingsRepository(private val context: Context) {
 
     /** Apply optional `[tailscale]` settings from an imported/synced client TOML profile. */
     suspend fun applyProfileTailscale(ts: ValidateTailscale) {
+        val merged = mergeProfileTailscale(current(), ts)
         updateTailscale(
-            enabled = ts.enabled,
-            hostname = ts.hostname?.takeIf { it.isNotBlank() },
-            authKey = ts.authKey?.takeIf { it.isNotBlank() },
-            controlUrl = ts.controlUrl,
-            magicDns = ts.magicDns,
-            acceptSubnets = ts.acceptSubnets,
-            proxyFallback = ts.proxyFallback,
+            enabled = merged.tailscaleEnabled,
+            hostname = merged.tailscaleHostname,
+            authKey = merged.tailscaleAuthKey,
+            controlUrl = merged.tailscaleControlUrl,
+            magicDns = merged.tailscaleMagicDns,
+            acceptSubnets = merged.tailscaleAcceptSubnets,
+            proxyFallback = merged.tailscaleProxyFallback,
+        )
+    }
+
+    companion object {
+        /**
+         * Pure merge rule for applying `[tailscale]` from TOML:
+         * - Omitted (`null`) fields keep existing values.
+         * - Blank `authKey`/`hostname` keep existing values.
+         * - Explicit `controlUrl = ""` clears any prior Headscale URL.
+         */
+        fun mergeProfileTailscale(current: AppSettings, ts: ValidateTailscale): AppSettings = current.copy(
+            tailscaleEnabled = ts.enabled ?: current.tailscaleEnabled,
+            tailscaleHostname = ts.hostname?.trim()?.takeIf { it.isNotEmpty() } ?: current.tailscaleHostname,
+            tailscaleAuthKey = ts.authKey?.trim()?.takeIf { it.isNotEmpty() } ?: current.tailscaleAuthKey,
+            tailscaleControlUrl = ts.controlUrl?.trim() ?: current.tailscaleControlUrl,
+            tailscaleMagicDns = ts.magicDns ?: current.tailscaleMagicDns,
+            tailscaleAcceptSubnets = ts.acceptSubnets ?: current.tailscaleAcceptSubnets,
+            tailscaleProxyFallback = ts.proxyFallback ?: current.tailscaleProxyFallback,
         )
     }
 }

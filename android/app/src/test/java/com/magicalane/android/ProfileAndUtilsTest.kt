@@ -1,7 +1,10 @@
 package com.magicalane.android
 
 import com.magicalane.android.core.ValidateResponse
+import com.magicalane.android.core.ValidateTailscale
+import com.magicalane.android.data.AppSettings
 import com.magicalane.android.data.ProfileRepository
+import com.magicalane.android.data.SettingsRepository
 import kotlinx.serialization.json.Json
 import com.magicalane.android.ui.screens.applyVisualEditsToToml
 import com.magicalane.android.vpn.NetworkUtils
@@ -105,5 +108,35 @@ class ProfileAndUtilsTest {
         val withoutTs = """{"ok":true,"servers":[],"groups":[],"rulesCount":0,"dnsMode":"fakeip","mode":"tun","socks5Port":1080,"warnings":[]}"""
         val parsedNoTs = json.decodeFromString<ValidateResponse>(withoutTs)
         assertEquals(null, parsedNoTs.tailscale)
+    }
+
+    @Test
+    fun mergeProfileTailscalePreservesBlankAuthKeyAndHostnameAndClearsExplicitEmptyControlUrl() {
+        val current = AppSettings(
+            tailscaleEnabled = true,
+            tailscaleHostname = "pixel-9",
+            tailscaleAuthKey = "hskey-existing",
+            tailscaleControlUrl = "https://hs.example.com",
+            tailscaleMagicDns = true,
+            tailscaleAcceptSubnets = true,
+            tailscaleProxyFallback = false,
+        )
+        val merged = SettingsRepository.mergeProfileTailscale(
+            current,
+            ValidateTailscale(
+                enabled = false,
+                controlUrl = "",
+                authKey = "   ",
+                hostname = "",
+                acceptSubnets = false,
+            ),
+        )
+        assertEquals(false, merged.tailscaleEnabled)
+        assertEquals("pixel-9", merged.tailscaleHostname)
+        assertEquals("hskey-existing", merged.tailscaleAuthKey)
+        assertEquals("", merged.tailscaleControlUrl)
+        assertEquals(true, merged.tailscaleMagicDns)
+        assertEquals(false, merged.tailscaleAcceptSubnets)
+        assertEquals(false, merged.tailscaleProxyFallback)
     }
 }

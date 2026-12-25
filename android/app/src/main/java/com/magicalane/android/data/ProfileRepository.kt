@@ -31,6 +31,7 @@ data class ImportOutcome(
     val certificate: CaCertificate? = null,
     val warnings: List<String> = emptyList(),
     val error: String? = null,
+    val unchanged: Boolean = false,
 )
 
 class ProfileRepository(private val context: Context) {
@@ -352,7 +353,7 @@ class ProfileRepository(private val context: Context) {
                 if (r.code == 304) {
                     val updated = profile.copy(lastSyncedAt = System.currentTimeMillis(), lastSyncError = null)
                     addOrUpdateProfile(updated)
-                    return@withContext ImportOutcome(ok = true, profile = updated)
+                    return@withContext ImportOutcome(ok = true, profile = updated, unchanged = true)
                 }
                 if (!r.isSuccessful) {
                     val msg = "HTTP ${r.code}: ${r.message}"
@@ -396,23 +397,46 @@ class ProfileRepository(private val context: Context) {
                     }
                     warnings = v.warnings
                 }
+                val isUnchanged = newToml == profile.toml
                 val updated = profile.copy(
                     toml = newToml,
                     etag = r.header("ETag") ?: profile.etag,
                     lastSyncedAt = System.currentTimeMillis(),
                     lastSyncError = null,
-                    updatedAt = System.currentTimeMillis(),
+                    updatedAt = if (isUnchanged) profile.updatedAt else System.currentTimeMillis(),
                 )
                 addOrUpdateProfile(updated)
-                ImportOutcome(ok = true, profile = updated, warnings = warnings)
+                ImportOutcome(ok = true, profile = updated, warnings = warnings, unchanged = isUnchanged)
             }
         }
 
-    suspend fun syncAll(localProxyPort: Int? = null): Int {
+    /** Apply optional `[tailscale]` settings declared in `toml` if valid and present. */
+    suspend fun applyTailscaleFromToml(toml: String, settings: SettingsRepository): Boolean =
+        withContext(Dispatchers.IO) {
+            val v = NativeCore.validateConfig(toml)
+            if (v.ok && v.tailscale != null) {
+                settings.applyProfileTailscale(v.tailscale)
+                true
+            } else {
+                false
+            }
+        }
+
+    suspend fun syncAll(
+        localProxyPort: Int? = null,
+        settings: SettingsRepository? = null,
+        activeProfileId: String? = null,
+    ): Int {
         var synced = 0
         for (p in _profiles.value) {
             if (!p.sourceUrl.isNullOrBlank()) {
-                if (syncProfile(p.id, localProxyPort).ok) synced++
+                val res = syncProfile(p.id, localProxyPort)
+                if (res.ok) {
+                    synced++
+                    if (settings != null && p.id == activeProfileId && !res.unchanged && res.profile != null) {
+                        applyTailscaleFromToml(res.profile.toml, settings)
+                    }
+                }
             }
         }
         return synced

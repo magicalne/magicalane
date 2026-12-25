@@ -20,7 +20,12 @@ class ConfigSyncWorker(
     override suspend fun doWork(): Result {
         val app = applicationContext as MagicalaneApp
         val port = VpnStateManager.state.value.stats.socksPort.takeIf { it > 0 }
-        app.profileRepository.syncAll(localProxyPort = port)
+        val activeId = app.settingsRepository.current().activeProfileId
+        app.profileRepository.syncAll(
+            localProxyPort = port,
+            settings = app.settingsRepository,
+            activeProfileId = activeId,
+        )
         return Result.success()
     }
 

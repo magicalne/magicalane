@@ -42,14 +42,29 @@ magicalane --config /path/to/client.toml --qr-offline
 
 ### Option 4: Remote Subscription URL Sync
 
-Host your `.mgl` bundle or `.toml` config over HTTPS or a Tailscale URL and add it under **Profiles → Import → Add Remote Sync URL** (supports optional Bearer/custom `Authorization` headers, ETag caching, pull-to-refresh, periodic WorkManager background sync, and syncing through the local proxy).
+Host your `.mgl` bundle or `.toml` config over HTTPS (for example a private GitHub repo with a read-only fine-grained PAT) or a Tailscale URL and add it under **Profiles → Import → Add Remote Sync URL** (supports optional Bearer/custom `Authorization` headers, ETag caching, pull-to-refresh, periodic WorkManager background sync, and syncing through the local proxy).
 
 ## Tailscale Support
 
 Because Android only permits one active `VpnService` at a time, Magicalane ships **two** ways to use Tailscale:
 
-1. **Built-in Tailscale (`tsnet`) — Default & Recommended**: Open the **Tailscale** tab, enable **Built-in Tailscale (tsnet)**, and tap **Sign in with Tailscale** (opens Chrome Custom Tab) — or expand **Advanced** to supply a pre-auth key and/or custom **Headscale** control URL. Tailnet traffic (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`, approved subnet routes, and MagicDNS `*.ts.net`) goes straight to `tsnet` inside Magicalane's single VPN while internet traffic uses your Magicalane routing rules.
+1. **Built-in Tailscale (`tsnet`) — Default & Recommended**: Open the **Tailscale** tab, enable **Built-in Tailscale (tsnet)**, and tap **Sign in with Tailscale** (opens Chrome Custom Tab) — or expand **Advanced** to supply a pre-auth key and/or custom **Headscale** control URL. Tailnet traffic (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`, approved subnet routes excluding default `/0` exit-node routes, and MagicDNS `*.ts.net`) goes straight to `tsnet` inside Magicalane's single VPN while internet traffic uses your Magicalane routing rules.
 2. **Coexistence Fallback (Local Proxy Mode)**: On **Home**, switch the segmented toggle from **VPN** to **Local Proxy** (`127.0.0.1:1080` SOCKS5/HTTP) so you can run the official Tailscale app alongside Magicalane. You can also toggle **Tailnet via Proxy Server (Fallback)** when built-in `tsnet` is off.
+
+### Syncing Tailscale / Headscale Settings in `client.toml`
+
+Add an optional top-level `[tailscale]` section (after `kind = { Client = ... }`) so every Android device receives your Headscale/Tailscale configuration automatically when importing, selecting, or syncing the profile:
+
+```toml
+[tailscale]
+enabled = true
+control_url = "https://headscale.example.com"
+accept_subnets = true
+magic_dns = true
+# auth_key = "hskey-..."   # optional; omit hostname so each device keeps its own name
+```
+
+On HTTP `304 Not Modified` syncs — or HTTP `200 OK` responses whose normalized TOML body is identical to the stored profile — existing local Tailscale settings are left untouched. Blank or omitted `auth_key`/`hostname` fields preserve the device's existing values; omitted fields also keep prior values across profile switches, so set `control_url = ""` explicitly if a profile needs to switch back from Headscale to official Tailscale.
 
 ## Release Signing (GitHub Actions)
 

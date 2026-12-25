@@ -399,7 +399,13 @@ func tsnet_status_json() *C.char {
 		}
 		if p.PrimaryRoutes != nil {
 			for i := 0; i < p.PrimaryRoutes.Len(); i++ {
-				cidr := p.PrimaryRoutes.At(i).String()
+				pfx := p.PrimaryRoutes.At(i)
+				if pfx.Bits() == 0 {
+					// Never treat advertised exit-node default routes (0.0.0.0/0, ::/0)
+					// as subnet routes intercepted by the TUN Tailscale bridge.
+					continue
+				}
+				cidr := pfx.String()
 				pd.Subnets = append(pd.Subnets, cidr)
 				if !seenSub[cidr] {
 					seenSub[cidr] = true

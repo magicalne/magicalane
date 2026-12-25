@@ -12,6 +12,7 @@ import com.magicalane.android.core.AppProxyMode
 import com.magicalane.android.core.ConnectionMode
 import com.magicalane.android.core.RoutingOverride
 import com.magicalane.android.core.ThemeMode
+import com.magicalane.android.core.ValidateTailscale
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -186,5 +187,37 @@ class SettingsRepository(private val context: Context) {
             acceptSubnets?.let { p[Keys.TS_ACCEPT_SUBNETS] = it }
             proxyFallback?.let { p[Keys.TS_PROXY_FALLBACK] = it }
         }
+    }
+
+    /** Apply optional `[tailscale]` settings from an imported/synced client TOML profile. */
+    suspend fun applyProfileTailscale(ts: ValidateTailscale) {
+        val merged = mergeProfileTailscale(current(), ts)
+        updateTailscale(
+            enabled = merged.tailscaleEnabled,
+            hostname = merged.tailscaleHostname,
+            authKey = merged.tailscaleAuthKey,
+            controlUrl = merged.tailscaleControlUrl,
+            magicDns = merged.tailscaleMagicDns,
+            acceptSubnets = merged.tailscaleAcceptSubnets,
+            proxyFallback = merged.tailscaleProxyFallback,
+        )
+    }
+
+    companion object {
+        /**
+         * Pure merge rule for applying `[tailscale]` from TOML:
+         * - Omitted (`null`) fields keep existing values.
+         * - Blank `authKey`/`hostname` keep existing values.
+         * - Explicit `controlUrl = ""` clears any prior Headscale URL.
+         */
+        fun mergeProfileTailscale(current: AppSettings, ts: ValidateTailscale): AppSettings = current.copy(
+            tailscaleEnabled = ts.enabled ?: current.tailscaleEnabled,
+            tailscaleHostname = ts.hostname?.trim()?.takeIf { it.isNotEmpty() } ?: current.tailscaleHostname,
+            tailscaleAuthKey = ts.authKey?.trim()?.takeIf { it.isNotEmpty() } ?: current.tailscaleAuthKey,
+            tailscaleControlUrl = ts.controlUrl?.trim() ?: current.tailscaleControlUrl,
+            tailscaleMagicDns = ts.magicDns ?: current.tailscaleMagicDns,
+            tailscaleAcceptSubnets = ts.acceptSubnets ?: current.tailscaleAcceptSubnets,
+            tailscaleProxyFallback = ts.proxyFallback ?: current.tailscaleProxyFallback,
+        )
     }
 }

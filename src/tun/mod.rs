@@ -77,6 +77,30 @@ pub enum RoutingModeOverride {
     Direct,
 }
 
+/// Parse Tailscale/Headscale advertised subnet CIDRs while ignoring default
+/// exit-node routes (`0.0.0.0/0` and `::/0`) so they cannot hijack all
+/// internet egress away from Magicalane's proxy routing rules.
+pub fn parse_tailscale_subnets(cidrs: &[String]) -> IpRanges {
+    let mut parsed = Vec::new();
+    for c in cidrs {
+        if let Some((ip_s, len_s)) = c.split_once('/')
+            && let (Ok(ip), Ok(len)) = (ip_s.trim().parse::<IpAddr>(), len_s.trim().parse::<u8>())
+        {
+            if len == 0 {
+                continue;
+            }
+            let max_len = match ip {
+                IpAddr::V4(_) => 32,
+                IpAddr::V6(_) => 128,
+            };
+            if len <= max_len {
+                parsed.push((ip, len));
+            }
+        }
+    }
+    IpRanges::from_cidrs(&parsed)
+}
+
 /// Live Tailscale `tsnet` bridge configuration shared with `serve_fd`.
 /// Updated hot without restarting the Android `VpnService`.
 #[derive(Debug, Default)]
@@ -1815,6 +1839,24 @@ mod tests {
         assert!(ts.is_tailnet_domain("nas.mytailnet.ts.net."));
         assert!(ts.is_tailnet_domain("NAS"));
         assert!(!ts.is_tailnet_domain("example.com"));
+    }
+
+    #[test]
+    fn parse_tailscale_subnets_skips_default_exit_routes() {
+        let cidrs = vec![
+            "0.0.0.0/0".to_string(),
+            "::/0".to_string(),
+            "192.168.2.0/24".to_string(),
+            "fd00:1234::/64".to_string(),
+            "10.0.0.0/99".to_string(),
+            "not-a-cidr".to_string(),
+        ];
+        let ranges = parse_tailscale_subnets(&cidrs);
+        assert!(ranges.contains("192.168.2.50".parse().unwrap()));
+        assert!(ranges.contains("fd00:1234::1".parse().unwrap()));
+        assert!(!ranges.contains("1.1.1.1".parse().unwrap()));
+        assert!(!ranges.contains("8.8.8.8".parse().unwrap()));
+        assert!(!ranges.contains("2001:4860:4860::8888".parse().unwrap()));
     }
 
     fn build_ipv4_udp(

@@ -11,6 +11,29 @@ pub struct Config {
     pub tuning: Option<Tuning>,
     /// Live status page ([status]; client kind — see `StatusConfig`).
     pub status: Option<StatusConfig>,
+    /// Optional embedded Tailscale/Headscale client settings synced with client configs.
+    #[serde(default)]
+    pub tailscale: Option<TailscaleConfig>,
+}
+
+/// Optional `[tailscale]` client configuration (used by Android embedded `tsnet`
+/// and portable config sync so Headscale/Tailscale settings travel in `client.toml`).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct TailscaleConfig {
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub control_url: Option<String>,
+    #[serde(default)]
+    pub auth_key: Option<String>,
+    #[serde(default)]
+    pub hostname: Option<String>,
+    #[serde(default)]
+    pub magic_dns: Option<bool>,
+    #[serde(default)]
+    pub accept_subnets: Option<bool>,
+    #[serde(default)]
+    pub proxy_fallback: Option<bool>,
 }
 
 /// Transport & relay tuning knobs (see `KcpTuning` / `QuicTuning` / `RelayTuning`).
@@ -709,5 +732,36 @@ mod tests {
         let r = cfg.tuning.unwrap().relay.unwrap();
         assert_eq!(r.half_close_duration(), None);
         assert_eq!(r.keepalive_idle, 0);
+    }
+
+    #[test]
+    fn tailscale_config_parses_optional_section() {
+        let base = "password = \"x\"\nbandwidth = 65536\nverbose = false\nkind = { Client = { proxy = { host = \"h\", port = 4433 }, socks5_port = 1080, tproxy = { mode = \"tun\", tcp_port = 0, udp_port = 0 } } }\n";
+        let cfg: Config = toml::from_str(base).unwrap();
+        assert!(cfg.tailscale.is_none());
+
+        let partial = format!(
+            "{base}\n[tailscale]\nenabled = true\ncontrol_url = \"https://hs.example.com\"\n"
+        );
+        let cfg: Config = toml::from_str(&partial).unwrap();
+        let ts = cfg.tailscale.unwrap();
+        assert_eq!(ts.enabled, Some(true));
+        assert_eq!(ts.control_url.as_deref(), Some("https://hs.example.com"));
+        assert!(ts.auth_key.is_none());
+        assert!(ts.hostname.is_none());
+        assert!(ts.accept_subnets.is_none());
+
+        let full = format!(
+            "{base}\n[tailscale]\nenabled = true\ncontrol_url = \"https://hs.example.com\"\nauth_key = \"tskey-test\"\nhostname = \"phone\"\nmagic_dns = true\naccept_subnets = false\nproxy_fallback = true\n"
+        );
+        let cfg: Config = toml::from_str(&full).unwrap();
+        let ts = cfg.tailscale.unwrap();
+        assert_eq!(ts.enabled, Some(true));
+        assert_eq!(ts.control_url.as_deref(), Some("https://hs.example.com"));
+        assert_eq!(ts.auth_key.as_deref(), Some("tskey-test"));
+        assert_eq!(ts.hostname.as_deref(), Some("phone"));
+        assert_eq!(ts.magic_dns, Some(true));
+        assert_eq!(ts.accept_subnets, Some(false));
+        assert_eq!(ts.proxy_fallback, Some(true));
     }
 }

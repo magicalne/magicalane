@@ -376,6 +376,22 @@ struct ValidateGroup {
 }
 
 #[derive(Serialize)]
+struct ValidateTailscale {
+    enabled: Option<bool>,
+    #[serde(rename = "controlUrl")]
+    control_url: Option<String>,
+    #[serde(rename = "authKey")]
+    auth_key: Option<String>,
+    hostname: Option<String>,
+    #[serde(rename = "magicDns")]
+    magic_dns: Option<bool>,
+    #[serde(rename = "acceptSubnets")]
+    accept_subnets: Option<bool>,
+    #[serde(rename = "proxyFallback")]
+    proxy_fallback: Option<bool>,
+}
+
+#[derive(Serialize)]
 struct ValidateResp {
     ok: bool,
     error: Option<String>,
@@ -389,6 +405,7 @@ struct ValidateResp {
     #[serde(rename = "socks5Port")]
     socks5_port: u16,
     warnings: Vec<String>,
+    tailscale: Option<ValidateTailscale>,
 }
 
 #[derive(Serialize)]
@@ -457,15 +474,7 @@ fn parse_cidr_list(json: &str) -> IpRanges {
                 .map(|v| v.into_iter().map(|e| e.cidr).collect())
         })
         .unwrap_or_default();
-    let mut parsed = Vec::new();
-    for c in items {
-        if let Some((ip_s, len_s)) = c.split_once('/')
-            && let (Ok(ip), Ok(len)) = (ip_s.trim().parse::<IpAddr>(), len_s.trim().parse::<u8>())
-        {
-            parsed.push((ip, len));
-        }
-    }
-    IpRanges::from_cidrs(&parsed)
+    magicalane::tun::parse_tailscale_subnets(&items)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -793,109 +802,129 @@ pub extern "system" fn Java_com_magicalane_android_core_NativeCore_nativeValidat
             mode: "off".into(),
             socks5_port: 1080,
             warnings: vec![],
+            tailscale: None,
         },
-        Ok(cfg) => match cfg.kind {
-            Kind::Server { .. } => ValidateResp {
-                ok: false,
-                error: Some(
-                    "Server configs cannot run on Android client; import a Client config.".into(),
-                ),
-                servers: vec![],
-                groups: vec![],
-                rules_count: 0,
-                dns_mode: "fakeip".into(),
-                mode: "off".into(),
-                socks5_port: 1080,
-                warnings: vec![],
-            },
-            Kind::Client {
-                proxy,
-                server,
-                group,
-                socks5_port,
-                tproxy,
-                routing,
-                ..
-            } => {
-                let mut warnings = Vec::new();
-                let mut servers = Vec::new();
-                let check_ca = |name: &str,
-                                ca_path: &Option<String>,
-                                ca_pem: &Option<String>,
-                                warnings: &mut Vec<String>|
-                 -> bool {
-                    if ca_pem
-                        .as_deref()
-                        .map(|s| !s.trim().is_empty())
-                        .unwrap_or(false)
-                    {
-                        return false;
-                    }
-                    if let Some(p) = ca_path
-                        && !p.trim().is_empty()
-                        && !Path::new(p).exists()
-                    {
-                        warnings.push(format!("Server '{name}' CA file missing: {p}"));
-                        return true;
-                    }
-                    false
-                };
-                servers.push(ValidateServer {
-                    name: "default".into(),
-                    host: proxy.host,
-                    port: proxy.port,
-                    protocol: proxy.protocol.unwrap_or_else(|| "quic".into()),
-                    ca_missing: check_ca("default", &proxy.ca_path, &proxy.ca_pem, &mut warnings),
-                    has_ca_pem: proxy
-                        .ca_pem
-                        .as_deref()
-                        .map(|s| !s.trim().is_empty())
-                        .unwrap_or(false),
-                    ca_path: proxy.ca_path,
-                });
-                for s in server {
-                    let missing = check_ca(&s.name, &s.ca_path, &s.ca_pem, &mut warnings);
+        Ok(cfg) => {
+            let tailscale_out = cfg.tailscale.map(|ts| ValidateTailscale {
+                enabled: ts.enabled,
+                control_url: ts.control_url,
+                auth_key: ts.auth_key,
+                hostname: ts.hostname,
+                magic_dns: ts.magic_dns,
+                accept_subnets: ts.accept_subnets,
+                proxy_fallback: ts.proxy_fallback,
+            });
+            match cfg.kind {
+                Kind::Server { .. } => ValidateResp {
+                    ok: false,
+                    error: Some(
+                        "Server configs cannot run on Android client; import a Client config."
+                            .into(),
+                    ),
+                    servers: vec![],
+                    groups: vec![],
+                    rules_count: 0,
+                    dns_mode: "fakeip".into(),
+                    mode: "off".into(),
+                    socks5_port: 1080,
+                    warnings: vec![],
+                    tailscale: None,
+                },
+                Kind::Client {
+                    proxy,
+                    server,
+                    group,
+                    socks5_port,
+                    tproxy,
+                    routing,
+                    ..
+                } => {
+                    let mut warnings = Vec::new();
+                    let mut servers = Vec::new();
+                    let check_ca = |name: &str,
+                                    ca_path: &Option<String>,
+                                    ca_pem: &Option<String>,
+                                    warnings: &mut Vec<String>|
+                     -> bool {
+                        if ca_pem
+                            .as_deref()
+                            .map(|s| !s.trim().is_empty())
+                            .unwrap_or(false)
+                        {
+                            return false;
+                        }
+                        if let Some(p) = ca_path
+                            && !p.trim().is_empty()
+                            && !Path::new(p).exists()
+                        {
+                            warnings.push(format!("Server '{name}' CA file missing: {p}"));
+                            return true;
+                        }
+                        false
+                    };
                     servers.push(ValidateServer {
-                        name: s.name,
-                        host: s.host,
-                        port: s.port,
-                        protocol: s.protocol.unwrap_or_else(|| "quic".into()),
-                        ca_missing: missing,
-                        has_ca_pem: s
+                        name: "default".into(),
+                        host: proxy.host,
+                        port: proxy.port,
+                        protocol: proxy.protocol.unwrap_or_else(|| "quic".into()),
+                        ca_missing: check_ca(
+                            "default",
+                            &proxy.ca_path,
+                            &proxy.ca_pem,
+                            &mut warnings,
+                        ),
+                        has_ca_pem: proxy
                             .ca_pem
                             .as_deref()
-                            .map(|v| !v.trim().is_empty())
+                            .map(|s| !s.trim().is_empty())
                             .unwrap_or(false),
-                        ca_path: s.ca_path,
+                        ca_path: proxy.ca_path,
                     });
-                }
-                let groups_out = group
-                    .into_iter()
-                    .map(|g| ValidateGroup {
-                        name: g.name,
-                        gtype: g.gtype,
-                        members: g.servers,
-                    })
-                    .collect();
-                let mode_str = match tproxy.mode() {
-                    TproxyMode::Off => "off",
-                    TproxyMode::Tproxy => "tproxy",
-                    TproxyMode::Tun => "tun",
-                };
-                let rules_count = routing.as_ref().map(|r| r.rule.len()).unwrap_or(0);
-                ValidateResp {
-                    ok: true,
-                    error: None,
-                    servers,
-                    groups: groups_out,
-                    rules_count,
-                    dns_mode: tproxy.dns_mode().to_string(),
-                    mode: mode_str.to_string(),
-                    socks5_port,
-                    warnings,
+                    for s in server {
+                        let missing = check_ca(&s.name, &s.ca_path, &s.ca_pem, &mut warnings);
+                        servers.push(ValidateServer {
+                            name: s.name,
+                            host: s.host,
+                            port: s.port,
+                            protocol: s.protocol.unwrap_or_else(|| "quic".into()),
+                            ca_missing: missing,
+                            has_ca_pem: s
+                                .ca_pem
+                                .as_deref()
+                                .map(|v| !v.trim().is_empty())
+                                .unwrap_or(false),
+                            ca_path: s.ca_path,
+                        });
+                    }
+                    let groups_out = group
+                        .into_iter()
+                        .map(|g| ValidateGroup {
+                            name: g.name,
+                            gtype: g.gtype,
+                            members: g.servers,
+                        })
+                        .collect();
+                    let mode_str = match tproxy.mode() {
+                        TproxyMode::Off => "off",
+                        TproxyMode::Tproxy => "tproxy",
+                        TproxyMode::Tun => "tun",
+                    };
+                    let rules_count = routing.as_ref().map(|r| r.rule.len()).unwrap_or(0);
+                    ValidateResp {
+                        ok: true,
+                        error: None,
+                        servers,
+                        groups: groups_out,
+                        rules_count,
+                        dns_mode: tproxy.dns_mode().to_string(),
+                        mode: mode_str.to_string(),
+                        socks5_port,
+                        warnings,
+                        tailscale: tailscale_out,
+                    }
                 }
             }
-        },
+        }
     };
     return_json(&mut env, &resp)
 }

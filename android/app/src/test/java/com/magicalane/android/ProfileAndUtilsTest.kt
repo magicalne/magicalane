@@ -1,6 +1,8 @@
 package com.magicalane.android
 
+import com.magicalane.android.core.ValidateResponse
 import com.magicalane.android.data.ProfileRepository
+import kotlinx.serialization.json.Json
 import com.magicalane.android.ui.screens.applyVisualEditsToToml
 import com.magicalane.android.vpn.NetworkUtils
 import org.junit.Assert.assertEquals
@@ -62,5 +64,46 @@ class ProfileAndUtilsTest {
         assertTrue(updated.contains("password = \"p\$w\\\\1\\\"\$2\""))
         assertTrue(updated.contains("host = \"host\$1\\\\test\""))
         assertTrue(updated.contains("port = 8443"))
+    }
+
+    @Test
+    fun validateResponseParsesOptionalTailscaleBlock() {
+        val withTs = """
+            {
+              "ok": true,
+              "servers": [],
+              "groups": [],
+              "rulesCount": 1,
+              "dnsMode": "fakeip",
+              "mode": "tun",
+              "socks5Port": 1080,
+              "warnings": [],
+              "tailscale": {
+                "enabled": true,
+                "controlUrl": "https://headscale.example.com",
+                "authKey": "hskey-test",
+                "magicDns": true,
+                "acceptSubnets": true
+              }
+            }
+        """.trimIndent()
+        val json = Json {
+            ignoreUnknownKeys = true
+            isLenient = true
+            encodeDefaults = true
+            coerceInputValues = true
+        }
+        val parsed = json.decodeFromString<ValidateResponse>(withTs)
+        assertTrue(parsed.ok)
+        assertEquals(true, parsed.tailscale?.enabled)
+        assertEquals("https://headscale.example.com", parsed.tailscale?.controlUrl)
+        assertEquals("hskey-test", parsed.tailscale?.authKey)
+        assertEquals(null, parsed.tailscale?.hostname)
+        assertEquals(true, parsed.tailscale?.magicDns)
+        assertEquals(true, parsed.tailscale?.acceptSubnets)
+
+        val withoutTs = """{"ok":true,"servers":[],"groups":[],"rulesCount":0,"dnsMode":"fakeip","mode":"tun","socks5Port":1080,"warnings":[]}"""
+        val parsedNoTs = json.decodeFromString<ValidateResponse>(withoutTs)
+        assertEquals(null, parsedNoTs.tailscale)
     }
 }

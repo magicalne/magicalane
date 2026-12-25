@@ -313,6 +313,13 @@ kind = { Client = { proxy = { host = "${HOST_IP}", port = 14433, ca_path = "${OU
 congestion = "bbr"
 idle_timeout = 60
 keep_alive = 15
+
+[tailscale]
+enabled = true
+control_url = "http://${HOST_IP}:18080"
+auth_key = "${AUTH_KEY}"
+accept_subnets = true
+magic_dns = true
 EOF
 
 "$MGL_BIN" --config "$OUT/client-phone.toml" --share > "$OUT/share.log" 2>&1 &
@@ -430,33 +437,16 @@ FAKE_IP="$("$ADB" -s "$SERIAL" shell /data/local/tmp/mgl-probe dns fakeip-check.
 echo "$FAKE_IP" | grep -qE '^198\.1[89]\.' || fail "Expected 198.18/19.x FakeIP, got: $FAKE_IP"
 pass "Fake-IP DNS OK ($FAKE_IP)"
 
-# 13. Simultaneous Tailscale (tsnet) + Headscale inside active VPN
-echo "=== Configuring built-in Tailscale (Headscale) while VPN stays ON ==="
+# 13. Simultaneous Tailscale (tsnet) + Headscale auto-started from [tailscale] in imported client.toml!
+echo "=== Verifying zero-touch built-in Tailscale (Headscale) synced from client.toml ==="
 ui_tap "Tailscale" --bottom
 ui_wait_text "Built-in Tailscale" 10 || fail "Failed to navigate to Tailscale tab"
-sleep 1
-ui_tap "Advanced (Pre-Auth Key / Headscale)"
-sleep 1
-"$ADB" -s "$SERIAL" shell input swipe 540 1800 540 600 300
-sleep 0.5
-# Fill Pre-Auth Key and Custom Control URL
-ui_tap "Pre-Auth Key (optional)"
-"$ADB" -s "$SERIAL" shell input text "$AUTH_KEY"
-hide_kb
-sleep 0.5
-ui_tap "Custom Control URL (Headscale)"
-"$ADB" -s "$SERIAL" shell input text "http://${HOST_IP}:18080"
-hide_kb
-sleep 0.5
-"$ADB" -s "$SERIAL" shell input swipe 540 600 540 1900 300
-sleep 0.5
-ui_tap "Connect Tailnet"
 if ui_wait_text "Running" 45; then
-  pass "Built-in Tailscale tsnet reached Running state inside active VPN"
+  pass "Built-in Tailscale tsnet auto-started from [tailscale] and reached Running state inside active VPN"
 else
   snap "05-tailscale-debug"
   "$ADB" -s "$SERIAL" logcat -d -t 80
-  fail "Tailscale did not reach Running state"
+  fail "Tailscale did not auto-start into Running state from [tailscale] config"
 fi
 sleep 2
 snap "05-tailscale-connected"

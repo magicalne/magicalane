@@ -21,6 +21,17 @@ data class ValidateGroup(
 )
 
 @Serializable
+data class ValidateTailscale(
+    val enabled: Boolean? = null,
+    val controlUrl: String? = null,
+    val authKey: String? = null,
+    val hostname: String? = null,
+    val magicDns: Boolean? = null,
+    val acceptSubnets: Boolean? = null,
+    val proxyFallback: Boolean? = null,
+)
+
+@Serializable
 data class ValidateResponse(
     val ok: Boolean = false,
     val error: String? = null,
@@ -31,6 +42,7 @@ data class ValidateResponse(
     val mode: String = "off",
     val socks5Port: Int = 1080,
     val warnings: List<String> = emptyList(),
+    val tailscale: ValidateTailscale? = null,
 )
 
 @Serializable

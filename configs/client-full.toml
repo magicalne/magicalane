@@ -69,3 +69,14 @@ half_close_timeout = 60     # idle seconds after first FIN/EOF before teardown (
 keepalive_idle = 60         # seconds idle before TCP keepalive probes start (0 = off)
 keepalive_interval = 15     # seconds between unacknowledged keepalive probes
 keepalive_retries = 5       # unacknowledged probes before kernel drops dead peer
+
+# Optional embedded Tailscale / Headscale client settings (synced by Android v0.2.1+).
+# Omit `hostname` so each device keeps its own name.
+[tailscale]
+enabled = false
+control_url = "https://headscale.example.com"
+accept_subnets = true
+magic_dns = true
+# auth_key = "hskey-..."    # optional reusable pre-auth key (only in private config repos!)
+# hostname = "my-phone"
+# proxy_fallback = false

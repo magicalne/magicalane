@@ -213,6 +213,11 @@ private fun MagicalaneRoot(
         ContextCompat.startForegroundService(app, svcIntent)
     }
 
+    suspend fun activateProfile(profile: Profile) {
+        app.settingsRepository.setActiveProfile(profile.id)
+        app.profileRepository.applyTailscaleFromToml(profile.toml, app.settingsRepository)
+    }
+
     val vpnPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
     ) { res ->
@@ -231,7 +236,7 @@ private fun MagicalaneRoot(
                 val out = app.profileRepository.importFromUri(uri)
                 when {
                     out.ok && out.profile != null -> {
-                        app.settingsRepository.setActiveProfile(out.profile.id)
+                        activateProfile(out.profile)
                         showMsg("Imported ${out.profile.name}")
                     }
                     out.ok && out.certificate != null -> showMsg("Added CA cert ${out.certificate.name}")
@@ -338,7 +343,7 @@ private fun MagicalaneRoot(
                         }
                         when {
                             out.ok && out.profile != null -> {
-                                app.settingsRepository.setActiveProfile(out.profile.id)
+                                activateProfile(out.profile)
                                 showMsg("Imported ${out.profile.name}")
                             }
                             out.ok && out.certificate != null -> showMsg("Added CA cert ${out.certificate.name}")
@@ -421,13 +426,17 @@ private fun MagicalaneRoot(
                         activeProfileId = activeProfile?.id,
                         isSyncing = isSyncing,
                         onSelectProfile = { p ->
-                            scope.launch { app.settingsRepository.setActiveProfile(p.id) }
+                            scope.launch { activateProfile(p) }
                             showMsg("Selected ${p.name}")
                         },
                         onSyncAll = {
                             scope.launch {
                                 isSyncing = true
-                                val n = app.profileRepository.syncAll(runtime.stats.socksPort.takeIf { it > 0 })
+                                val n = app.profileRepository.syncAll(
+                                    localProxyPort = runtime.stats.socksPort.takeIf { it > 0 },
+                                    settings = app.settingsRepository,
+                                    activeProfileId = activeProfile?.id,
+                                )
                                 isSyncing = false
                                 showMsg("Synced $n profile(s)")
                             }
@@ -436,6 +445,9 @@ private fun MagicalaneRoot(
                             scope.launch {
                                 isSyncing = true
                                 val out = app.profileRepository.syncProfile(p.id, runtime.stats.socksPort.takeIf { it > 0 })
+                                if (out.ok && !out.unchanged && out.profile != null && out.profile.id == activeProfile?.id) {
+                                    app.profileRepository.applyTailscaleFromToml(out.profile.toml, app.settingsRepository)
+                                }
                                 isSyncing = false
                                 showMsg(if (out.ok) "Synced ${p.name}" else "Sync failed: ${out.error}")
                             }
@@ -478,7 +490,7 @@ private fun MagicalaneRoot(
                             scope.launch {
                                 val out = app.profileRepository.importFromText(text)
                                 if (out.ok && out.profile != null) {
-                                    app.settingsRepository.setActiveProfile(out.profile.id)
+                                    activateProfile(out.profile)
                                     showMsg("Imported ${out.profile.name}")
                                 } else if (out.ok && out.certificate != null) {
                                     showMsg("Added CA cert")
@@ -502,7 +514,7 @@ private fun MagicalaneRoot(
                                 if (out.ok && out.profile != null) {
                                     val updated = out.profile.copy(syncViaProxy = viaProxy)
                                     app.profileRepository.addOrUpdateProfile(updated)
-                                    app.settingsRepository.setActiveProfile(updated.id)
+                                    activateProfile(updated)
                                     showMsg("Synced ${updated.name}")
                                 } else {
                                     showMsg("Sync failed: ${out.error}")
@@ -542,7 +554,7 @@ private fun MagicalaneRoot(
                                 lastSyncedAt = ex?.lastSyncedAt,
                             )
                             app.profileRepository.addOrUpdateProfile(profile)
-                            scope.launch { app.settingsRepository.setActiveProfile(profile.id) }
+                            scope.launch { activateProfile(profile) }
                             showMsg("Saved ${profile.name}")
                             nav.popBackStack()
                         },
@@ -557,7 +569,7 @@ private fun MagicalaneRoot(
                             scope.launch {
                                 val out = app.profileRepository.importFromText(scanned)
                                 if (out.ok && out.profile != null) {
-                                    app.settingsRepository.setActiveProfile(out.profile.id)
+                                    activateProfile(out.profile)
                                     showMsg("Imported ${out.profile.name}")
                                 } else {
                                     showMsg("QR import failed: ${out.error}")

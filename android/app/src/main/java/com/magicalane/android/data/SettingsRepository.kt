@@ -12,6 +12,7 @@ import com.magicalane.android.core.AppProxyMode
 import com.magicalane.android.core.ConnectionMode
 import com.magicalane.android.core.RoutingOverride
 import com.magicalane.android.core.ThemeMode
+import com.magicalane.android.core.ValidateTailscale
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -186,5 +187,18 @@ class SettingsRepository(private val context: Context) {
             acceptSubnets?.let { p[Keys.TS_ACCEPT_SUBNETS] = it }
             proxyFallback?.let { p[Keys.TS_PROXY_FALLBACK] = it }
         }
+    }
+
+    /** Apply optional `[tailscale]` settings from an imported/synced client TOML profile. */
+    suspend fun applyProfileTailscale(ts: ValidateTailscale) {
+        updateTailscale(
+            enabled = ts.enabled,
+            hostname = ts.hostname?.takeIf { it.isNotBlank() },
+            authKey = ts.authKey?.takeIf { it.isNotBlank() },
+            controlUrl = ts.controlUrl,
+            magicDns = ts.magicDns,
+            acceptSubnets = ts.acceptSubnets,
+            proxyFallback = ts.proxyFallback,
+        )
     }
 }

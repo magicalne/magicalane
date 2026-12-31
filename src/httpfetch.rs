@@ -4,7 +4,7 @@
 //! direct socket); TLS via rustls + webpki roots for https URLs.
 //! Supports Content-Length, chunked, and connection-close bodies.
 
-use std::io;
+use std::{io, sync::OnceLock};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -76,29 +76,30 @@ where
 
     let mut raw = Vec::with_capacity(64 * 1024);
     let mut tmp = [0u8; 8192];
-    // Read at least the full head.
+    let mut head_end: Option<usize> = None;
+    let mut scan_from = 0usize;
     loop {
         let n = s.read(&mut tmp).await?;
         if n == 0 {
             break;
         }
         raw.extend_from_slice(&tmp[..n]);
-        if raw.windows(4).any(|w| w == b"\r\n\r\n") {
-            // keep reading only if more body is expected (handled below)
-            let head_end = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
-            if let Some(len) = content_length(&raw[..head_end]) {
-                if raw.len() >= head_end + len {
-                    break;
-                }
+        if head_end.is_none() {
+            if let Some(pos) = raw[scan_from..].windows(4).position(|w| w == b"\r\n\r\n") {
+                head_end = Some(scan_from + pos + 4);
+            } else {
+                scan_from = raw.len().saturating_sub(3);
             }
-            // chunked / close-delimited: read to EOF
+        }
+        if let Some(he) = head_end
+            && let Some(len) = content_length(&raw[..he])
+            && raw.len() >= he + len
+        {
+            break;
         }
     }
-    let head_end = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .map(|p| p + 4)
-        .ok_or_else(|| io::Error::other("provider fetch: truncated response"))?;
+    let head_end =
+        head_end.ok_or_else(|| io::Error::other("provider fetch: truncated response"))?;
     let head_text = String::from_utf8_lossy(&raw[..head_end]).into_owned();
     let status = head_text
         .lines()
@@ -175,17 +176,21 @@ where
     Ok(out)
 }
 
-/// TLS-wrap a stream for https URLs (webpki roots).
+static TLS_CONNECTOR: OnceLock<tokio_rustls::TlsConnector> = OnceLock::new();
+
+/// TLS-wrap a stream for https URLs (cached webpki roots connector).
 pub async fn tls_wrap<S>(s: S, host: &str) -> io::Result<tokio_rustls::client::TlsStream<S>>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let mut roots = rustls::RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let config = rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config));
+    let connector = TLS_CONNECTOR.get_or_init(|| {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let config = crate::tls_client_config_builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        tokio_rustls::TlsConnector::from(std::sync::Arc::new(config))
+    });
     let name = rustls_pki_types::ServerName::try_from(host.to_string())
         .map_err(|e| io::Error::other(e.to_string()))?;
     connector

@@ -118,10 +118,10 @@ async fn kcp_tls_loopback_echo() -> anyhow::Result<()> {
     // Self-signed cert for "localhost".
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
     let cert_der = rustls_pki_types::CertificateDer::from(cert.cert.der().to_vec());
-    let key_der = rustls_pki_types::PrivateKeyDer::try_from(cert.key_pair.serialize_der())
+    let key_der = rustls_pki_types::PrivateKeyDer::try_from(cert.signing_key.serialize_der())
         .map_err(|e| anyhow::anyhow!("{}", e))?;
 
-    let mut server_cfg = rustls::ServerConfig::builder()
+    let mut server_cfg = lib::tls_server_config_builder()
         .with_no_client_auth()
         .with_single_cert(vec![cert_der.clone()], key_der)?;
     server_cfg.alpn_protocols = vec![b"magicalane-kcp-1".to_vec()];
@@ -129,7 +129,7 @@ async fn kcp_tls_loopback_echo() -> anyhow::Result<()> {
 
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert_der)?;
-    let mut client_cfg = rustls::ClientConfig::builder()
+    let mut client_cfg = lib::tls_client_config_builder()
         .with_root_certificates(roots)
         .with_no_client_auth();
     client_cfg.alpn_protocols = vec![b"magicalane-kcp-1".to_vec()];

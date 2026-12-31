@@ -7,10 +7,11 @@
 //! inside the TOML so a desktop config imports cleanly onto Android (or
 //! another machine) with zero manual file copying.
 
+#[cfg(feature = "cli")]
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::{
     collections::BTreeMap,
     io::{Read, Write},
-    net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -19,6 +20,7 @@ use anyhow::{Context, Result, bail};
 use base64::Engine as _;
 use flate2::{Compression, read::GzDecoder, write::GzEncoder};
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "cli")]
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
@@ -26,6 +28,7 @@ use tokio::{
 
 pub const BUNDLE_VERSION: u32 = 1;
 const MAX_BUNDLE_FILE_BYTES: usize = 8 * 1024 * 1024;
+#[cfg(feature = "cli")]
 const MAX_OFFLINE_URI_BYTES: usize = 2400;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -180,100 +183,91 @@ pub fn pack_config_from_toml(
 
     // Walk `kind.Client` fields in `toml::Value` so we rewrite paths to
     // portable bundle-relative keys (`@bundle/ca-...`, `@bundle/lists/...`).
-    if let crate::config::Kind::Client { .. } = &cfg.kind {
-        if let Some(client) = value
+    if let crate::config::Kind::Client { .. } = &cfg.kind
+        && let Some(client) = value
             .get_mut("kind")
             .and_then(|v| v.as_table_mut())
             .and_then(|t| t.get_mut("Client"))
             .and_then(|v| v.as_table_mut())
+    {
+        if let Some(proxy) = client.get_mut("proxy").and_then(|v| v.as_table_mut())
+            && let Some(raw) = proxy
+                .get("ca_path")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+            && let Some(key) = bundle_cert(&raw)
         {
-            if let Some(proxy) = client.get_mut("proxy").and_then(|v| v.as_table_mut()) {
-                if let Some(raw) = proxy
-                    .get("ca_path")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string)
+            proxy.insert(
+                "ca_path".into(),
+                toml::Value::String(format!("@bundle/{key}")),
+            );
+        }
+        if let Some(servers) = client.get_mut("server").and_then(|v| v.as_array_mut()) {
+            for s in servers {
+                if let Some(tbl) = s.as_table_mut()
+                    && let Some(raw) = tbl
+                        .get("ca_path")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                    && let Some(key) = bundle_cert(&raw)
                 {
-                    if let Some(key) = bundle_cert(&raw) {
-                        proxy.insert(
-                            "ca_path".into(),
-                            toml::Value::String(format!("@bundle/{key}")),
-                        );
-                    }
+                    tbl.insert(
+                        "ca_path".into(),
+                        toml::Value::String(format!("@bundle/{key}")),
+                    );
                 }
             }
-            if let Some(servers) = client.get_mut("server").and_then(|v| v.as_array_mut()) {
-                for s in servers {
-                    if let Some(tbl) = s.as_table_mut() {
+        }
+        if let Some(routing) = client.get_mut("routing").and_then(|v| v.as_table_mut()) {
+            let geoip_dir = routing
+                .get("geoip_dir")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| "/etc/magicalane/geoip".to_string());
+            let mut packed_geoip = false;
+            let mut geoip_entries: Vec<(String, String)> = Vec::new();
+            if let Some(rules) = routing.get_mut("rule").and_then(|v| v.as_array_mut()) {
+                for r in rules {
+                    if let Some(tbl) = r.as_table_mut() {
                         if let Some(raw) = tbl
-                            .get("ca_path")
+                            .get("list_file")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string)
+                            && let Some(key) = bundle_file(&raw)
+                        {
+                            tbl.insert(
+                                "list_file".into(),
+                                toml::Value::String(format!("@bundle/{key}")),
+                            );
+                        }
+                        if let Some(cc) = tbl
+                            .get("geoip")
                             .and_then(|v| v.as_str())
                             .map(str::to_string)
                         {
-                            if let Some(key) = bundle_cert(&raw) {
-                                tbl.insert(
-                                    "ca_path".into(),
-                                    toml::Value::String(format!("@bundle/{key}")),
-                                );
+                            let cc_clean = sanitize_filename(&cc, "cn");
+                            let geo_path = resolve_asset_path(
+                                base_dir,
+                                &format!("{geoip_dir}/{cc_clean}.txt"),
+                            );
+                            if let Ok(content) = read_text_asset(&geo_path) {
+                                geoip_entries.push((format!("geoip/{cc_clean}.txt"), content));
+                                packed_geoip = true;
+                            } else {
+                                log::warn!("bundle: skipping geoip file {}", geo_path.display());
                             }
                         }
                     }
                 }
             }
-            if let Some(routing) = client.get_mut("routing").and_then(|v| v.as_table_mut()) {
-                let geoip_dir = routing
-                    .get("geoip_dir")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string)
-                    .unwrap_or_else(|| "/etc/magicalane/geoip".to_string());
-                let mut packed_geoip = false;
-                let mut geoip_entries: Vec<(String, String)> = Vec::new();
-                if let Some(rules) = routing.get_mut("rule").and_then(|v| v.as_array_mut()) {
-                    for r in rules {
-                        if let Some(tbl) = r.as_table_mut() {
-                            if let Some(raw) = tbl
-                                .get("list_file")
-                                .and_then(|v| v.as_str())
-                                .map(str::to_string)
-                            {
-                                if let Some(key) = bundle_file(&raw) {
-                                    tbl.insert(
-                                        "list_file".into(),
-                                        toml::Value::String(format!("@bundle/{key}")),
-                                    );
-                                }
-                            }
-                            if let Some(cc) = tbl
-                                .get("geoip")
-                                .and_then(|v| v.as_str())
-                                .map(str::to_string)
-                            {
-                                let cc_clean = sanitize_filename(&cc, "cn");
-                                let geo_path = resolve_asset_path(
-                                    base_dir,
-                                    &format!("{geoip_dir}/{cc_clean}.txt"),
-                                );
-                                if let Ok(content) = read_text_asset(&geo_path) {
-                                    geoip_entries.push((format!("geoip/{cc_clean}.txt"), content));
-                                    packed_geoip = true;
-                                } else {
-                                    log::warn!(
-                                        "bundle: skipping geoip file {}",
-                                        geo_path.display()
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-                for (k, v) in geoip_entries {
-                    files.insert(k, v);
-                }
-                if packed_geoip {
-                    routing.insert(
-                        "geoip_dir".into(),
-                        toml::Value::String("@bundle/geoip".into()),
-                    );
-                }
+            for (k, v) in geoip_entries {
+                files.insert(k, v);
+            }
+            if packed_geoip {
+                routing.insert(
+                    "geoip_dir".into(),
+                    toml::Value::String("@bundle/geoip".into()),
+                );
             }
         }
     }
@@ -285,19 +279,17 @@ pub fn pack_config_from_toml(
         .and_then(|v| v.as_array_mut())
     {
         for t in targets {
-            if let Some(tbl) = t.as_table_mut() {
-                if let Some(raw) = tbl
+            if let Some(tbl) = t.as_table_mut()
+                && let Some(raw) = tbl
                     .get("ca_path")
                     .and_then(|v| v.as_str())
                     .map(str::to_string)
-                {
-                    if let Some(key) = bundle_cert(&raw) {
-                        tbl.insert(
-                            "ca_path".into(),
-                            toml::Value::String(format!("@bundle/{key}")),
-                        );
-                    }
-                }
+                && let Some(key) = bundle_cert(&raw)
+            {
+                tbl.insert(
+                    "ca_path".into(),
+                    toml::Value::String(format!("@bundle/{key}")),
+                );
             }
         }
     }
@@ -383,29 +375,25 @@ pub fn unpack_to_dir(bundle: &PortableBundle, dest_dir: &Path) -> Result<UnpackR
         .and_then(|t| t.get_mut("Client"))
         .and_then(|v| v.as_table_mut())
     {
-        if let Some(proxy) = client.get_mut("proxy").and_then(|v| v.as_table_mut()) {
-            if let Some(raw) = proxy
+        if let Some(proxy) = client.get_mut("proxy").and_then(|v| v.as_table_mut())
+            && let Some(raw) = proxy
                 .get("ca_path")
                 .and_then(|v| v.as_str())
                 .map(str::to_string)
-            {
-                if let Some(new_path) = rewrite_cert_val(&raw, &mut warnings) {
-                    proxy.insert("ca_path".into(), toml::Value::String(new_path));
-                }
-            }
+            && let Some(new_path) = rewrite_cert_val(&raw, &mut warnings)
+        {
+            proxy.insert("ca_path".into(), toml::Value::String(new_path));
         }
         if let Some(servers) = client.get_mut("server").and_then(|v| v.as_array_mut()) {
             for s in servers {
-                if let Some(tbl) = s.as_table_mut() {
-                    if let Some(raw) = tbl
+                if let Some(tbl) = s.as_table_mut()
+                    && let Some(raw) = tbl
                         .get("ca_path")
                         .and_then(|v| v.as_str())
                         .map(str::to_string)
-                    {
-                        if let Some(new_path) = rewrite_cert_val(&raw, &mut warnings) {
-                            tbl.insert("ca_path".into(), toml::Value::String(new_path));
-                        }
-                    }
+                    && let Some(new_path) = rewrite_cert_val(&raw, &mut warnings)
+                {
+                    tbl.insert("ca_path".into(), toml::Value::String(new_path));
                 }
             }
         }
@@ -414,13 +402,12 @@ pub fn unpack_to_dir(bundle: &PortableBundle, dest_dir: &Path) -> Result<UnpackR
                 .get("geoip_dir")
                 .and_then(|v| v.as_str())
                 .map(str::to_string)
+                && (raw == "@bundle/geoip" || !Path::new(&raw).exists())
             {
-                if raw == "@bundle/geoip" || !Path::new(&raw).exists() {
-                    routing.insert(
-                        "geoip_dir".into(),
-                        toml::Value::String(geoip_dir.to_string_lossy().into_owned()),
-                    );
-                }
+                routing.insert(
+                    "geoip_dir".into(),
+                    toml::Value::String(geoip_dir.to_string_lossy().into_owned()),
+                );
             }
             if let Some(raw_cache) = routing
                 .get("fakeip_cache")
@@ -441,22 +428,21 @@ pub fn unpack_to_dir(bundle: &PortableBundle, dest_dir: &Path) -> Result<UnpackR
             }
             if let Some(rules) = routing.get_mut("rule").and_then(|v| v.as_array_mut()) {
                 for r in rules {
-                    if let Some(tbl) = r.as_table_mut() {
-                        if let Some(raw) = tbl
+                    if let Some(tbl) = r.as_table_mut()
+                        && let Some(raw) = tbl
                             .get("list_file")
                             .and_then(|v| v.as_str())
                             .map(str::to_string)
-                        {
-                            if let Some(key) = raw.strip_prefix("@bundle/") {
-                                let clean = key.strip_prefix("lists/").unwrap_or(key);
-                                let new_path = lists_dir.join(sanitize_filename(clean, "list.txt"));
-                                tbl.insert(
-                                    "list_file".into(),
-                                    toml::Value::String(new_path.to_string_lossy().into_owned()),
-                                );
-                            } else if !Path::new(&raw).exists() {
-                                warnings.push(format!("Missing rule list_file: {raw}"));
-                            }
+                    {
+                        if let Some(key) = raw.strip_prefix("@bundle/") {
+                            let clean = key.strip_prefix("lists/").unwrap_or(key);
+                            let new_path = lists_dir.join(sanitize_filename(clean, "list.txt"));
+                            tbl.insert(
+                                "list_file".into(),
+                                toml::Value::String(new_path.to_string_lossy().into_owned()),
+                            );
+                        } else if !Path::new(&raw).exists() {
+                            warnings.push(format!("Missing rule list_file: {raw}"));
                         }
                     }
                 }
@@ -471,16 +457,14 @@ pub fn unpack_to_dir(bundle: &PortableBundle, dest_dir: &Path) -> Result<UnpackR
         .and_then(|v| v.as_array_mut())
     {
         for t in targets {
-            if let Some(tbl) = t.as_table_mut() {
-                if let Some(raw) = tbl
+            if let Some(tbl) = t.as_table_mut()
+                && let Some(raw) = tbl
                     .get("ca_path")
                     .and_then(|v| v.as_str())
                     .map(str::to_string)
-                {
-                    if let Some(new_path) = rewrite_cert_val(&raw, &mut warnings) {
-                        tbl.insert("ca_path".into(), toml::Value::String(new_path));
-                    }
-                }
+                && let Some(new_path) = rewrite_cert_val(&raw, &mut warnings)
+            {
+                tbl.insert("ca_path".into(), toml::Value::String(new_path));
             }
         }
     }
@@ -684,8 +668,10 @@ fn emit_table_entries(out: &mut String, _prefix: &str, table: &toml::value::Tabl
 }
 
 /// Render a QR code as compact UTF-8 half-block art for terminals.
+#[cfg(feature = "cli")]
 pub fn render_terminal_qr(data: &str) -> Result<String> {
-    let code = qrcode::QrCode::new(data.as_bytes()).context("data too large for QR code")?;
+    let code = qrcode::QrCode::new(data.as_bytes())
+        .map_err(|e| anyhow::anyhow!("data too large for QR code: {e:?}"))?;
     let rendered = code
         .render::<qrcode::render::unicode::Dense1x2>()
         .dark_color(qrcode::render::unicode::Dense1x2::Light)
@@ -697,6 +683,7 @@ pub fn render_terminal_qr(data: &str) -> Result<String> {
 
 /// Collect candidate IPv4 addresses (LAN + Tailscale `100.64.0.0/10`) that a
 /// phone on the same Wi-Fi or tailnet can reach.
+#[cfg(feature = "cli")]
 pub fn detect_share_ips() -> Vec<Ipv4Addr> {
     let mut tailnet = Vec::new();
     let mut lan = Vec::new();
@@ -725,16 +712,17 @@ pub fn detect_share_ips() -> Vec<Ipv4Addr> {
 }
 
 /// Random 128-bit hex token for ephemeral share URLs.
+#[cfg(feature = "cli")]
 fn random_token() -> String {
-    use rand::RngCore;
     let mut bytes = [0u8; 16];
-    rand::thread_rng().fill_bytes(&mut bytes);
+    rand::fill(&mut bytes);
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Serve a `.mgl` bundle once (or until Ctrl+C / 5 min timeout) on an
 /// ephemeral port, printing a scannable `magicalane://fetch?url=...` QR code.
 /// Returns after serving the first matching GET request (or timing out).
+#[cfg(feature = "cli")]
 pub async fn serve_ephemeral_share(config_path: &Path, offline_qr: bool) -> Result<()> {
     let bundle = pack_config_file(config_path)?;
     let mgl_bytes = encode_mgl(&bundle)?;
@@ -948,6 +936,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "cli")]
     #[test]
     fn terminal_qr_renders() {
         let qr =

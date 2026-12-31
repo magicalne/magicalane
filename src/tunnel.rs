@@ -15,20 +15,12 @@
 //! alive again after one success. All selection is automatic — no
 //! manual mode.
 
-use std::{
-    collections::HashMap,
-    io,
-    pin::Pin,
-    sync::Arc,
-    task::{Context, Poll},
-};
-
-use futures::future::BoxFuture;
-use tokio::io::{AsyncRead, AsyncWrite};
+use std::{collections::HashMap, io, sync::Arc};
 
 use crate::{
     config::GroupSpec,
     connector::{Connector, QuicConnector},
+    delegate_async_io,
     kcp::connector::KcpConnector,
     socks5::proto::Addr,
 };
@@ -40,47 +32,9 @@ pub enum TunnelStream {
     Tcp(crate::tcp::connector::TcpTunnelStream),
 }
 
-impl AsyncRead for TunnelStream {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        match self.get_mut() {
-            TunnelStream::Quic(s) => Pin::new(s).poll_read(cx, buf),
-            TunnelStream::Kcp(s) => Pin::new(s).poll_read(cx, buf),
-            TunnelStream::Tcp(s) => Pin::new(s).poll_read(cx, buf),
-        }
-    }
-}
-
-impl AsyncWrite for TunnelStream {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<Result<usize, io::Error>> {
-        match self.get_mut() {
-            TunnelStream::Quic(s) => Pin::new(s).poll_write(cx, buf),
-            TunnelStream::Kcp(s) => Pin::new(s).poll_write(cx, buf),
-            TunnelStream::Tcp(s) => Pin::new(s).poll_write(cx, buf),
-        }
-    }
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), io::Error>> {
-        match self.get_mut() {
-            TunnelStream::Quic(s) => Pin::new(s).poll_flush(cx),
-            TunnelStream::Kcp(s) => Pin::new(s).poll_flush(cx),
-            TunnelStream::Tcp(s) => Pin::new(s).poll_flush(cx),
-        }
-    }
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), io::Error>> {
-        match self.get_mut() {
-            TunnelStream::Quic(s) => Pin::new(s).poll_shutdown(cx),
-            TunnelStream::Kcp(s) => Pin::new(s).poll_shutdown(cx),
-            TunnelStream::Tcp(s) => Pin::new(s).poll_shutdown(cx),
-        }
-    }
-}
+delegate_async_io!(
+    pub enum TunnelStream where {} { Quic, Kcp, Tcp }
+);
 
 /// One configured tunnel server, transport-agnostic.
 #[derive(Clone)]
@@ -119,21 +73,11 @@ impl TunnelConnector {
 impl Connector for TunnelConnector {
     type Connection = TunnelStream;
 
-    fn connect(&mut self, a: Addr) -> BoxFuture<'static, io::Result<Self::Connection>> {
-        let mut c = self.clone();
-        match &mut c {
-            TunnelConnector::Quic(qc) => {
-                let fut = Connector::connect(qc, a);
-                Box::pin(async move { fut.await.map(TunnelStream::Quic) })
-            }
-            TunnelConnector::Kcp(kc) => {
-                let fut = Connector::connect(kc, a);
-                Box::pin(async move { fut.await.map(TunnelStream::Kcp) })
-            }
-            TunnelConnector::Tcp(tc) => {
-                let fut = Connector::connect(tc, a);
-                Box::pin(async move { fut.await.map(TunnelStream::Tcp) })
-            }
+    async fn connect(&self, a: Addr) -> io::Result<Self::Connection> {
+        match self {
+            TunnelConnector::Quic(qc) => qc.connect(a).await.map(TunnelStream::Quic),
+            TunnelConnector::Kcp(kc) => kc.connect(a).await.map(TunnelStream::Kcp),
+            TunnelConnector::Tcp(tc) => tc.connect(a).await.map(TunnelStream::Tcp),
         }
     }
 }
@@ -254,8 +198,8 @@ impl Connector for ProxyPool {
     type Connection = TunnelStream;
 
     /// Default-target connect (DNS magic / provider fetches / unrouted callers).
-    fn connect(&mut self, a: Addr) -> BoxFuture<'static, io::Result<Self::Connection>> {
-        ProxyPool::connect(self, None, a, None)
+    async fn connect(&self, a: Addr) -> io::Result<Self::Connection> {
+        ProxyPool::connect(self, None, a, None).await
     }
 }
 
@@ -303,38 +247,32 @@ fn format_dst_key(addr: &Addr) -> String {
 impl Connector for RoutedConnector {
     type Connection = crate::tproxy::Remote<TunnelStream>;
 
-    fn connect(&mut self, a: Addr) -> BoxFuture<'static, io::Result<Self::Connection>> {
-        let pool = self.pool.clone();
-        let router = self.router.clone();
-        let label = self.label;
-        Box::pin(async move {
-            let (addr, decision) = router.route_addr_labeled(a, label);
-            let dst_key = format_dst_key(&addr);
-            match decision.action {
-                crate::routing::Action::Direct => {
-                    log::info!("{label} relay {dst_key}: direct");
-                    let mut direct = router.direct.clone();
-                    let out = direct.connect(addr).await?;
-                    Ok(crate::tproxy::Remote::Direct(out))
-                }
-                crate::routing::Action::Proxy => {
-                    let target = decision.server.as_deref();
-                    let entry = pool.resolve_sticky(target, &dst_key)?;
-                    let target_name = target.unwrap_or_else(|| pool.default_name());
-                    if target_name == entry.name.as_ref() {
-                        log::info!("{label} relay {dst_key}: tunnel ({})", entry.name);
-                    } else {
-                        log::info!(
-                            "{label} relay {dst_key}: tunnel ({target_name} -> {})",
-                            entry.name
-                        );
-                    }
-                    let mut c = entry.connector.clone();
-                    let tunnel = c.connect(addr).await?;
-                    Ok(crate::tproxy::Remote::Tunnel(tunnel))
-                }
+    async fn connect(&self, a: Addr) -> io::Result<Self::Connection> {
+        let (addr, decision) = self.router.route_addr_labeled(a, self.label);
+        let dst_key = format_dst_key(&addr);
+        match decision.action {
+            crate::routing::Action::Direct => {
+                log::info!("{} relay {dst_key}: direct", self.label);
+                let out = self.router.direct.connect(addr).await?;
+                Ok(crate::tproxy::Remote::Direct(out))
             }
-        })
+            crate::routing::Action::Proxy => {
+                let target = decision.server.as_deref();
+                let entry = self.pool.resolve_sticky(target, &dst_key)?;
+                let target_name = target.unwrap_or_else(|| self.pool.default_name());
+                if target_name == entry.name.as_ref() {
+                    log::info!("{} relay {dst_key}: tunnel ({})", self.label, entry.name);
+                } else {
+                    log::info!(
+                        "{} relay {dst_key}: tunnel ({target_name} -> {})",
+                        self.label,
+                        entry.name
+                    );
+                }
+                let tunnel = entry.connector.connect(addr).await?;
+                Ok(crate::tproxy::Remote::Tunnel(tunnel))
+            }
+        }
     }
 }
 
@@ -584,11 +522,11 @@ impl ProxyPool {
             Strategy::Fallback => {
                 // Walk members in priority order: first alive wins.
                 for m in &g.members {
-                    if let Ok(entry) = self.resolve_name(m, depth + 1) {
-                        if entry.alive() {
-                            g.set_chosen(entry.name.clone());
-                            return Ok(entry);
-                        }
+                    if let Ok(entry) = self.resolve_name(m, depth + 1)
+                        && entry.alive()
+                    {
+                        g.set_chosen(entry.name.clone());
+                        return Ok(entry);
                     }
                 }
                 // Nothing alive: first member (the connect will fail loudly).
@@ -596,19 +534,18 @@ impl ProxyPool {
             }
             Strategy::UrlTest { .. } => {
                 // The probe task maintains `chosen`; serve it while alive.
-                if let Some(chosen) = g.chosen() {
-                    if let Some(entry) = self.inner.servers.get(&chosen) {
-                        if entry.alive() {
-                            return Ok(entry.clone());
-                        }
-                    }
+                if let Some(chosen) = g.chosen()
+                    && let Some(entry) = self.inner.servers.get(&chosen)
+                    && entry.alive()
+                {
+                    return Ok(entry.clone());
                 }
                 // Stopgap until the next probe reelects: any alive member.
                 for m in &g.members {
-                    if let Ok(entry) = self.resolve_name(m, depth + 1) {
-                        if entry.alive() {
-                            return Ok(entry);
-                        }
+                    if let Ok(entry) = self.resolve_name(m, depth + 1)
+                        && entry.alive()
+                    {
+                        return Ok(entry);
                     }
                 }
                 self.resolve_name(&g.members[0], depth + 1)
@@ -638,17 +575,17 @@ impl ProxyPool {
     /// strategies behave like `resolve`.
     pub fn resolve_sticky(&self, target: Option<&str>, key: &str) -> io::Result<Arc<ServerEntry>> {
         let name = target.unwrap_or(&self.inner.default);
-        if let Some(g) = self.inner.groups.get(name) {
-            if let Strategy::LoadBalance { sticky: true } = g.strategy {
-                let alive = self.alive_members(g, 0);
-                if !alive.is_empty() {
-                    let mut h = std::collections::hash_map::DefaultHasher::new();
-                    std::hash::Hash::hash(&key, &mut h);
-                    let i = std::hash::Hasher::finish(&h) as usize % alive.len();
-                    return Ok(alive[i].clone());
-                }
-                return self.resolve_name(&g.members[0], 0);
+        if let Some(g) = self.inner.groups.get(name)
+            && let Strategy::LoadBalance { sticky: true } = g.strategy
+        {
+            let alive = self.alive_members(g, 0);
+            if !alive.is_empty() {
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                std::hash::Hash::hash(&key, &mut h);
+                let i = std::hash::Hasher::finish(&h) as usize % alive.len();
+                return Ok(alive[i].clone());
             }
+            return self.resolve_name(&g.members[0], 0);
         }
         self.resolve(target)
     }
@@ -656,20 +593,17 @@ impl ProxyPool {
     /// Connect through a target (None = default). The decision layer's
     /// `server` name flows in here. `dst_key` (destination domain or
     /// ip:port) enables sticky load-balance when present.
-    pub fn connect(
+    pub async fn connect(
         &self,
         target: Option<&str>,
         dst: Addr,
         dst_key: Option<&str>,
-    ) -> BoxFuture<'static, io::Result<TunnelStream>> {
+    ) -> io::Result<TunnelStream> {
         let entry = match dst_key {
-            Some(k) => self.resolve_sticky(target, k),
-            None => self.resolve(target),
+            Some(k) => self.resolve_sticky(target, k)?,
+            None => self.resolve(target)?,
         };
-        Box::pin(async move {
-            let mut c = entry?.connector.clone();
-            c.connect(dst).await
-        })
+        entry.connector.connect(dst).await
     }
 
     /// Drop all cached transport connections (e.g. on network handover).
@@ -995,10 +929,10 @@ async fn probe_cycle(pool: &ProxyPool, gname: &str, url: &str) {
     if let Strategy::UrlTest { tolerance_ms } = group.strategy {
         let mut best: Option<(&Arc<str>, std::time::Duration)> = None;
         for (name, lat) in &results {
-            if let Some(lat) = lat {
-                if best.is_none() || Some(*lat) < best.map(|(_, l)| l) {
-                    best = Some((name, *lat));
-                }
+            if let Some(lat) = lat
+                && (best.is_none() || Some(*lat) < best.map(|(_, l)| l))
+            {
+                best = Some((name, *lat));
             }
         }
         if let Some((best_name, best_lat)) = best {
@@ -1032,8 +966,7 @@ async fn probe_one(
     u: &crate::httpfetch::Url<'_>,
 ) -> bool {
     let fut = async {
-        let mut c = connector.clone();
-        let stream = c.connect(addr).await?;
+        let stream = connector.connect(addr).await?;
         let body = if u.tls {
             let tls = crate::httpfetch::tls_wrap(stream, u.host).await?;
             crate::httpfetch::fetch_over(tls, u).await

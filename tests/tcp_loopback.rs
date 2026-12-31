@@ -6,7 +6,6 @@
 
 use std::{net::SocketAddr, path::PathBuf, time::Duration};
 
-use futures::future::BoxFuture;
 use lib::{
     connector::{Connector, LocalConnector},
     socks5::proto::Addr,
@@ -33,7 +32,7 @@ fn write_cert(cert_path: &PathBuf, key_path: &PathBuf) {
     let cert =
         rcgen::generate_simple_self_signed(vec!["localhost".into(), "127.0.0.1".into()]).unwrap();
     std::fs::write(cert_path, cert.cert.pem()).unwrap();
-    std::fs::write(key_path, cert.key_pair.serialize_pem()).unwrap();
+    std::fs::write(key_path, cert.signing_key.serialize_pem()).unwrap();
 }
 
 /// Local TCP echo server; returns its address.
@@ -100,14 +99,14 @@ async fn tcp_transport_tls_loopback_echo() -> anyhow::Result<()> {
     }
 
     // Client connector -> echo through the tunnel.
-    let mut client = tcp::connector::TcpConnector::new(
+    let client = tcp::connector::TcpConnector::new(
         "localhost",
         port,
         Some(ca_path),
         b"sekret".to_vec(),
         true,
     )?;
-    let mut stream = Connector::connect(&mut client, Addr::SocketAddr(echo)).await?;
+    let mut stream = Connector::connect(&client, Addr::SocketAddr(echo)).await?;
 
     let payload: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
     stream.write_all(&payload).await?;
@@ -152,16 +151,14 @@ async fn tcp_transport_wrong_password_rejected() -> anyhow::Result<()> {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
-    let mut client = tcp::connector::TcpConnector::new(
+    let client = tcp::connector::TcpConnector::new(
         "localhost",
         port,
         Some(ca_path),
         b"wrong".to_vec(),
         true,
     )?;
-    let res: BoxFuture<'_, std::io::Result<tcp::connector::TcpTunnelStream>> =
-        Connector::connect(&mut client, Addr::SocketAddr(echo));
-    let err = match res.await {
+    let err = match Connector::connect(&client, Addr::SocketAddr(echo)).await {
         Ok(_) => panic!("wrong password must be rejected"),
         Err(e) => e,
     };

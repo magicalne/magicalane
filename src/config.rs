@@ -382,6 +382,33 @@ pub struct TransparentProxyConfig {
     pub dns_mode: Option<String>,
 }
 
+/// DNS interception mode (`[kind.Client.tproxy] dns_mode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DnsMode {
+    #[default]
+    Tunnel,
+    FakeIp,
+    Off,
+}
+
+impl DnsMode {
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "fakeip" => Self::FakeIp,
+            "off" => Self::Off,
+            _ => Self::Tunnel,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Tunnel => "tunnel",
+            Self::FakeIp => "fakeip",
+            Self::Off => "off",
+        }
+    }
+}
+
 impl TransparentProxyConfig {
     pub fn mode(&self) -> TproxyMode {
         self.mode.unwrap_or(TproxyMode::Off)
@@ -402,6 +429,9 @@ impl TransparentProxyConfig {
     }
     pub fn dns_mode(&self) -> &str {
         self.dns_mode.as_deref().unwrap_or("tunnel")
+    }
+    pub fn dns_mode_enum(&self) -> DnsMode {
+        DnsMode::parse(self.dns_mode())
     }
 }
 
@@ -477,23 +507,29 @@ impl RoutingSpec {
     pub fn tunnel_targets(&self) -> Vec<String> {
         let mut out = Vec::new();
         for r in &self.rule {
-            if let Some(a) = &r.action {
-                if a != "direct" && a != "proxy" && !out.contains(a) {
-                    out.push(a.clone());
-                }
+            if let Some(a) = &r.action
+                && a != "direct"
+                && a != "proxy"
+                && !out.contains(a)
+            {
+                out.push(a.clone());
             }
         }
         for p in &self.provider {
-            if let Some(a) = &p.action {
-                if a != "direct" && a != "proxy" && !out.contains(a) {
-                    out.push(a.clone());
-                }
+            if let Some(a) = &p.action
+                && a != "direct"
+                && a != "proxy"
+                && !out.contains(a)
+            {
+                out.push(a.clone());
             }
         }
-        if let Some(d) = &self.default {
-            if d != "direct" && d != "proxy" && !out.contains(d) {
-                out.push(d.clone());
-            }
+        if let Some(d) = &self.default
+            && d != "direct"
+            && d != "proxy"
+            && !out.contains(d)
+        {
+            out.push(d.clone());
         }
         out
     }

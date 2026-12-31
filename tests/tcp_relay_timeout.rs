@@ -22,7 +22,7 @@ const QUIET: Duration = Duration::from_secs(11);
 
 #[tokio::test]
 async fn tcp_transport_relay_survives_idle_longer_than_handshake_timeout() -> anyhow::Result<()> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    lib::install_default_crypto_provider();
 
     // --- origin echo
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
@@ -55,7 +55,7 @@ async fn tcp_transport_relay_survives_idle_longer_than_handshake_timeout() -> an
     let key_path = dir.join("server.key");
     let ca_path = dir.join("ca.pem");
     std::fs::write(&cert_path, cert.cert.pem())?;
-    std::fs::write(&key_path, cert.key_pair.serialize_pem())?;
+    std::fs::write(&key_path, cert.signing_key.serialize_pem())?;
     std::fs::write(&ca_path, cert.cert.pem())?;
 
     // no local_addr() on the transport server: pick a free port ourselves
@@ -93,8 +93,7 @@ async fn tcp_transport_relay_survives_idle_longer_than_handshake_timeout() -> an
 
     // --- full relay, then idle past the (old) kill deadline, then talk
     let addr = lib::socks5::proto::Addr::SocketAddr(origin);
-    let mut c = connector.clone();
-    let mut io = tokio::time::timeout(Duration::from_secs(10), c.connect(addr)).await??;
+    let mut io = tokio::time::timeout(Duration::from_secs(10), connector.connect(addr)).await??;
 
     io.write_all(b"first").await?;
     io.flush().await?;

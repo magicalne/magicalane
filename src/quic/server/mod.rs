@@ -5,12 +5,8 @@ use std::{
 };
 
 use log::info;
-use pin_project::pin_project;
 use socket2::{Domain, Protocol, Socket, Type};
-use tokio::{
-    io::{AsyncRead, AsyncWrite},
-    spawn,
-};
+use tokio::spawn;
 
 use crate::connector::Connector;
 use crate::{
@@ -25,10 +21,9 @@ use crate::{
 pub mod conn;
 pub mod stream;
 
-#[pin_project]
 pub struct Server<C> {
     connector: C,
-    passwd: Vec<u8>,
+    passwd: Arc<[u8]>,
     endpoint: quinn::Endpoint,
     bandwidth: usize,
     relay: RelayTuning,
@@ -44,11 +39,11 @@ impl<C> Server<C> {
         tuning: Option<QuicTuning>,
     ) -> Result<Self> {
         let (key, cert) = key_cert;
-        info!("key path: {:?}", &key);
-        info!("cert path: {:?}", &cert);
+        info!("key path: {:?}", key);
+        info!("cert path: {:?}", cert);
         let key = load_private_key(key.as_path())?;
         let cert_chain = load_private_cert(cert.as_path())?;
-        let mut server_config = rustls::ServerConfig::builder()
+        let mut server_config = crate::tls_server_config_builder()
             .with_no_client_auth()
             .with_single_cert(cert_chain, key)?;
         server_config.alpn_protocols = ALPN_QUIC.iter().map(|p| p.to_vec()).collect();
@@ -59,7 +54,7 @@ impl<C> Server<C> {
         let addr = SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), port);
         let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
         let _ = socket.set_only_v6(false); // dual-stack: accept IPv4
-        info!("Server bind: {:?}", &addr);
+        info!("Server bind: {:?}", addr);
         socket.bind(&addr.into())?;
         socket.set_nonblocking(true)?;
         super::set_socket_buffers(&socket)?;
@@ -69,10 +64,9 @@ impl<C> Server<C> {
             socket.into(),
             quinn::default_runtime().unwrap(),
         )?;
-        let passwd = passwd.into_bytes();
         Ok(Self {
             connector,
-            passwd,
+            passwd: Arc::from(passwd.into_bytes()),
             endpoint,
             bandwidth,
             relay: RelayTuning::default(),
@@ -89,15 +83,11 @@ impl<C> Server<C> {
     }
 }
 
-impl<C, IO> Server<C>
+impl<C> Server<C>
 where
-    IO: AsyncRead + AsyncWrite + Unpin + 'static,
-    C: Connector<Connection = IO> + Send + 'static,
+    C: Connector + 'static,
 {
     pub async fn run(&mut self) -> Result<()> {
-        // Debug counters (env MAGICALANE_DEBUG_COUNTERS=1): log
-        // accepted-connection total and live connections so teardown
-        // retention is visible from the outside (issue #29 tooling).
         let counters = std::env::var("MAGICALANE_DEBUG_COUNTERS")
             .map(|v| v == "1")
             .unwrap_or(false);
@@ -136,16 +126,14 @@ where
                     Ok(conn) => {
                         trace_accept(&conn);
                         super::spawn_close_watcher(conn.clone(), "server");
-                        let mut c = Connection::new(conn, connector, passwd, bandwidth)
+                        let c = Connection::new(conn, connector, passwd, bandwidth)
                             .with_half_close_timeout(half_close);
                         if let Err(err) = c.accept().await {
-                            // Accept only ends when the connection does; the
-                            // close watcher logs the transport-level reason.
-                            log::debug!("Quic connection error: {:?}", err);
+                            log::debug!("Quic connection error: {err:?}");
                         }
                     }
                     Err(err) => {
-                        log::info!("Connection error: {:?}", err);
+                        log::info!("Connection error: {err:?}");
                     }
                 }
             });

@@ -7,19 +7,11 @@
 //!
 //! Everything else goes to the underlying connector (LocalConnector).
 
-use std::{
-    io,
-    pin::Pin,
-    task::{Context, Poll},
-};
-
-use futures::future::BoxFuture;
-use tokio::io::{AsyncRead, AsyncWrite};
-
-use std::net::SocketAddr;
+use std::{io, net::SocketAddr, sync::Arc};
 
 use crate::{
     connector::{Connector, LocalConnector},
+    delegate_async_io,
     dns::DnsRelayStream,
     socks5::proto::Addr,
     udp::UdpFramedStream,
@@ -32,59 +24,24 @@ pub enum Remote {
     Udp(UdpFramedStream),
 }
 
-impl AsyncRead for Remote {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        match self.get_mut() {
-            Remote::Tcp(s) => Pin::new(s).poll_read(cx, buf),
-            Remote::Dns(s) => Pin::new(s).poll_read(cx, buf),
-            Remote::Udp(s) => Pin::new(s).poll_read(cx, buf),
-        }
-    }
-}
-
-impl AsyncWrite for Remote {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<std::result::Result<usize, io::Error>> {
-        match self.get_mut() {
-            Remote::Tcp(s) => Pin::new(s).poll_write(cx, buf),
-            Remote::Dns(s) => Pin::new(s).poll_write(cx, buf),
-            Remote::Udp(s) => Pin::new(s).poll_write(cx, buf),
-        }
-    }
-    fn poll_flush(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<std::result::Result<(), io::Error>> {
-        match self.get_mut() {
-            Remote::Tcp(s) => Pin::new(s).poll_flush(cx),
-            Remote::Dns(s) => Pin::new(s).poll_flush(cx),
-            Remote::Udp(s) => Pin::new(s).poll_flush(cx),
-        }
-    }
-    fn poll_shutdown(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<std::result::Result<(), io::Error>> {
-        match self.get_mut() {
-            Remote::Tcp(s) => Pin::new(s).poll_shutdown(cx),
-            Remote::Dns(s) => Pin::new(s).poll_shutdown(cx),
-            Remote::Udp(s) => Pin::new(s).poll_shutdown(cx),
-        }
-    }
-}
+delegate_async_io!(
+    pub enum Remote where {} { Tcp, Dns, Udp }
+);
 
 /// Wraps the local connector and intercepts magic destinations.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct DispatchConnector {
     local: LocalConnector,
-    dns_upstreams: Vec<SocketAddr>,
+    dns_upstreams: Arc<[SocketAddr]>,
+}
+
+impl Default for DispatchConnector {
+    fn default() -> Self {
+        Self {
+            local: LocalConnector::default(),
+            dns_upstreams: Arc::from([]),
+        }
+    }
 }
 
 impl DispatchConnector {
@@ -92,13 +49,11 @@ impl DispatchConnector {
         Self::default()
     }
 
-    /// Server-side resolution through the layered resolver (cache ->
-    /// hosts -> racing `[dns] upstream`), used for both TCP relays and
-    /// the DNS magic relay.
-    pub fn with_resolver(resolver: std::sync::Arc<crate::dns::resolve::Resolver>) -> Self {
+    pub fn with_resolver(resolver: Arc<crate::dns::resolve::Resolver>) -> Self {
+        let upstreams: Arc<[SocketAddr]> = resolver.upstreams().into();
         Self {
-            local: LocalConnector::new(resolver.clone()),
-            dns_upstreams: resolver.upstreams().to_vec(),
+            local: LocalConnector::new(resolver),
+            dns_upstreams: upstreams,
         }
     }
 
@@ -111,19 +66,15 @@ impl DispatchConnector {
 impl Connector for DispatchConnector {
     type Connection = Remote;
 
-    fn connect(&mut self, a: Addr) -> BoxFuture<'static, io::Result<Self::Connection>> {
+    async fn connect(&self, a: Addr) -> io::Result<Self::Connection> {
         match a {
-            Addr::DomainName(ref host, _) if host.as_slice() == crate::dns::DNS_MAGIC_HOST => {
-                let upstreams = self.dns_upstreams.clone();
-                Box::pin(async move { Ok(Remote::Dns(DnsRelayStream::new(upstreams))) })
-            }
+            Addr::DomainName(ref host, _) if host.as_slice() == crate::dns::DNS_MAGIC_HOST => Ok(
+                Remote::Dns(DnsRelayStream::new(self.dns_upstreams.to_vec())),
+            ),
             Addr::DomainName(ref host, _) if host.as_slice() == crate::udp::UDP_MAGIC_HOST => {
-                Box::pin(async { Ok(Remote::Udp(UdpFramedStream::new())) })
+                Ok(Remote::Udp(UdpFramedStream::new()))
             }
-            _ => {
-                let mut local = self.local.clone();
-                Box::pin(async move { local.connect(a).await.map(Remote::Tcp) })
-            }
+            _ => self.local.connect(a).await.map(Remote::Tcp),
         }
     }
 }

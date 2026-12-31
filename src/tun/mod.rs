@@ -33,7 +33,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use bytes::BufMut;
+use bytes::{Buf, BufMut, BytesMut};
 use log::{debug, info, warn};
 use smoltcp::{
     iface::{Config as IfaceConfig, Interface, SocketHandle, SocketSet},
@@ -52,9 +52,10 @@ use tokio::{
 use tokio_util::sync::PollSender;
 
 use crate::{
+    config::DnsMode,
     connector::Connector,
     dns,
-    proxy::Proxy,
+    proxy::{Proxy, RelayRole},
     routing::{Action, IpRanges, Target},
     tproxy::TproxyRouter,
 };
@@ -168,7 +169,7 @@ pub struct TunServeOptions {
     pub tun_v4: Ipv4Addr,
     pub tun_v6: Ipv6Addr,
     pub mtu: usize,
-    pub dns_mode: String,
+    pub dns_mode: DnsMode,
     pub aaaa: dns::AaaaMode,
     pub v6_intercept: bool,
     pub fakeip_filter: Arc<RwLock<Vec<String>>>,
@@ -184,7 +185,7 @@ impl Default for TunServeOptions {
             tun_v4: TUN_ADDR.parse().unwrap(),
             tun_v6: TUN_ADDR6.parse().unwrap(),
             mtu: 65535,
-            dns_mode: "fakeip".into(),
+            dns_mode: DnsMode::FakeIp,
             aaaa: dns::AaaaMode::Auto,
             v6_intercept: true,
             fakeip_filter: Arc::new(RwLock::new(Vec::new())),
@@ -350,7 +351,7 @@ fn utun_strip(frame: &[u8]) -> Option<&[u8]> {
     matches!(pkt.first().map(|b| b >> 4), Some(4) | Some(6)).then_some(pkt)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(test, target_os = "macos"))]
 fn utun_prepend(pkt: &[u8]) -> Vec<u8> {
     let af: u32 = if pkt.first().map(|b| b >> 4) == Some(6) {
         libc::AF_INET6 as u32
@@ -386,10 +387,169 @@ mod mac_tests {
     }
 }
 
+fn write_all_tun_fd(fd: RawFd, buf: &[u8]) {
+    let mut off = 0;
+    while off < buf.len() {
+        let n = unsafe {
+            libc::write(
+                fd,
+                buf[off..].as_ptr() as *const libc::c_void,
+                buf.len() - off,
+            )
+        };
+        if n <= 0 {
+            break; // WouldBlock: drop (TCP retransmits)
+        }
+        off += n as usize;
+    }
+}
+
+fn internet_checksum(parts: &[&[u8]]) -> u16 {
+    let mut sum: u32 = 0;
+    let mut pending: Option<u8> = None;
+    for part in parts {
+        let mut idx = 0usize;
+        if let Some(prev) = pending.take() {
+            if let Some(&first) = part.first() {
+                sum += u16::from_be_bytes([prev, first]) as u32;
+                idx = 1;
+            } else {
+                pending = Some(prev);
+                continue;
+            }
+        }
+        let slice = &part[idx..];
+        let mut chunks = slice.chunks_exact(2);
+        for c in &mut chunks {
+            sum += u16::from_be_bytes([c[0], c[1]]) as u32;
+        }
+        if let Some(&rem) = chunks.remainder().first() {
+            pending = Some(rem);
+        }
+    }
+    if let Some(last) = pending {
+        sum += u16::from_be_bytes([last, 0]) as u32;
+    }
+    while sum >> 16 != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+/// Build a complete IPv4/IPv6 + UDP reply packet directly into `out`
+/// (with the 4-byte AF prefix on macOS utun), avoiding allocating a 256 KiB
+/// smoltcp `UdpSocket` per DNS flow.
+fn write_udp_reply_packet(
+    out: &mut [u8],
+    src: SocketAddr,
+    dst: SocketAddr,
+    payload: &[u8],
+) -> Option<usize> {
+    #[cfg(target_os = "macos")]
+    let hdr_off = 4usize;
+    #[cfg(not(target_os = "macos"))]
+    let hdr_off = 0usize;
+
+    let udp_len = 8usize.checked_add(payload.len())?;
+    if udp_len > u16::MAX as usize {
+        return None;
+    }
+    match (src, dst) {
+        (SocketAddr::V4(s4), SocketAddr::V4(d4)) => {
+            let total = 20usize.checked_add(udp_len)?;
+            if total > u16::MAX as usize || hdr_off + total > out.len() {
+                return None;
+            }
+            #[cfg(target_os = "macos")]
+            out[..4].copy_from_slice(&(libc::AF_INET as u32).to_be_bytes());
+            let pkt = &mut out[hdr_off..hdr_off + total];
+            pkt[..20].fill(0);
+            pkt[0] = 0x45;
+            pkt[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+            pkt[8] = 64;
+            pkt[9] = 17;
+            pkt[12..16].copy_from_slice(&s4.ip().octets());
+            pkt[16..20].copy_from_slice(&d4.ip().octets());
+            let ip_csum = internet_checksum(&[&pkt[..20]]);
+            pkt[10..12].copy_from_slice(&ip_csum.to_be_bytes());
+
+            pkt[20..22].copy_from_slice(&s4.port().to_be_bytes());
+            pkt[22..24].copy_from_slice(&d4.port().to_be_bytes());
+            pkt[24..26].copy_from_slice(&(udp_len as u16).to_be_bytes());
+            pkt[26..28].fill(0);
+            pkt[28..].copy_from_slice(payload);
+
+            let mut pseudo = [0u8; 12];
+            pseudo[0..4].copy_from_slice(&s4.ip().octets());
+            pseudo[4..8].copy_from_slice(&d4.ip().octets());
+            pseudo[9] = 17;
+            pseudo[10..12].copy_from_slice(&(udp_len as u16).to_be_bytes());
+            let mut udp_csum = internet_checksum(&[&pseudo, &pkt[20..]]);
+            if udp_csum == 0 {
+                udp_csum = 0xFFFF;
+            }
+            pkt[26..28].copy_from_slice(&udp_csum.to_be_bytes());
+            Some(hdr_off + total)
+        }
+        (SocketAddr::V6(s6), SocketAddr::V6(d6)) => {
+            let total = 40usize.checked_add(udp_len)?;
+            if hdr_off + total > out.len() {
+                return None;
+            }
+            #[cfg(target_os = "macos")]
+            out[..4].copy_from_slice(&(libc::AF_INET6 as u32).to_be_bytes());
+            let pkt = &mut out[hdr_off..hdr_off + total];
+            pkt[..40].fill(0);
+            pkt[0] = 0x60;
+            pkt[4..6].copy_from_slice(&(udp_len as u16).to_be_bytes());
+            pkt[6] = 17;
+            pkt[7] = 64;
+            pkt[8..24].copy_from_slice(&s6.ip().octets());
+            pkt[24..40].copy_from_slice(&d6.ip().octets());
+
+            pkt[40..42].copy_from_slice(&s6.port().to_be_bytes());
+            pkt[42..44].copy_from_slice(&d6.port().to_be_bytes());
+            pkt[44..46].copy_from_slice(&(udp_len as u16).to_be_bytes());
+            pkt[46..48].fill(0);
+            pkt[48..].copy_from_slice(payload);
+
+            let mut pseudo = [0u8; 40];
+            pseudo[0..16].copy_from_slice(&s6.ip().octets());
+            pseudo[16..32].copy_from_slice(&d6.ip().octets());
+            pseudo[32..36].copy_from_slice(&(udp_len as u32).to_be_bytes());
+            pseudo[39] = 17;
+            let mut udp_csum = internet_checksum(&[&pseudo, &pkt[40..]]);
+            if udp_csum == 0 {
+                udp_csum = 0xFFFF;
+            }
+            pkt[46..48].copy_from_slice(&udp_csum.to_be_bytes());
+            Some(hdr_off + total)
+        }
+        _ => None,
+    }
+}
+
+fn send_dns_reply(
+    fd: RawFd,
+    scratch: &mut Vec<u8>,
+    src: SocketAddr,
+    dst: SocketAddr,
+    payload: &[u8],
+) {
+    let need = 48 + payload.len();
+    if scratch.len() < need {
+        scratch.resize(need, 0);
+    }
+    if let Some(len) = write_udp_reply_packet(scratch, src, dst, payload) {
+        write_all_tun_fd(fd, &scratch[..len]);
+    }
+}
+
 struct TunPhy {
     fd: RawFd,
     mtu: usize,
     rx_queue: VecDeque<Vec<u8>>,
+    tx_buf: Vec<u8>,
 }
 
 struct PhyRx {
@@ -403,49 +563,61 @@ impl RxToken for PhyRx {
         f(&self.buf)
     }
 }
-struct PhyTx {
+struct PhyTx<'a> {
     fd: RawFd,
+    buf: &'a mut Vec<u8>,
 }
-impl TxToken for PhyTx {
+impl TxToken for PhyTx<'_> {
     fn consume<R, F>(self, len: usize, f: F) -> R
     where
         F: FnOnce(&mut [u8]) -> R,
     {
-        let mut buf = vec![0u8; len];
-        let r = f(&mut buf);
         #[cfg(target_os = "macos")]
-        let buf = utun_prepend(&buf);
-        let mut off = 0;
-        while off < buf.len() {
-            let n = unsafe {
-                libc::write(
-                    self.fd,
-                    buf[off..].as_ptr() as *const libc::c_void,
-                    buf.len() - off,
-                )
-            };
-            if n <= 0 {
-                break; // WouldBlock: drop (TCP retransmits)
-            }
-            off += n as usize;
+        let hdr_off = 4usize;
+        #[cfg(not(target_os = "macos"))]
+        let hdr_off = 0usize;
+
+        let need = hdr_off + len;
+        if self.buf.len() < need {
+            self.buf.resize(need, 0);
         }
+        let r = f(&mut self.buf[hdr_off..need]);
+        #[cfg(target_os = "macos")]
+        {
+            let af: u32 = if self.buf[hdr_off..need].first().map(|b| b >> 4) == Some(6) {
+                libc::AF_INET6 as u32
+            } else {
+                libc::AF_INET as u32
+            };
+            self.buf[..4].copy_from_slice(&af.to_be_bytes());
+        }
+        write_all_tun_fd(self.fd, &self.buf[..need]);
         r
     }
 }
 
 impl Device for TunPhy {
     type RxToken<'a> = PhyRx;
-    type TxToken<'a> = PhyTx;
+    type TxToken<'a> = PhyTx<'a>;
 
     fn receive(
         &mut self,
         _t: smoltcp::time::Instant,
     ) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
         let buf = self.rx_queue.pop_front()?;
-        Some((PhyRx { buf }, PhyTx { fd: self.fd }))
+        Some((
+            PhyRx { buf },
+            PhyTx {
+                fd: self.fd,
+                buf: &mut self.tx_buf,
+            },
+        ))
     }
     fn transmit(&mut self, _t: smoltcp::time::Instant) -> Option<Self::TxToken<'_>> {
-        Some(PhyTx { fd: self.fd })
+        Some(PhyTx {
+            fd: self.fd,
+            buf: &mut self.tx_buf,
+        })
     }
     fn capabilities(&self) -> DeviceCapabilities {
         let mut c = DeviceCapabilities::default();
@@ -457,17 +629,17 @@ impl Device for TunPhy {
 
 // ------------------------------------------------------------ byte queue
 
-/// Byte queue with waker for the app-facing read side of TCP flows.
+/// Contiguous byte queue with waker for the app-facing read side of TCP flows.
 #[derive(Default)]
 pub struct ByteQueue {
-    q: VecDeque<u8>,
+    q: BytesMut,
     closed: bool,
     waker: Option<Waker>,
 }
 
 impl ByteQueue {
     fn push(&mut self, data: &[u8]) {
-        self.q.extend(data.iter().copied());
+        self.q.extend_from_slice(data);
         if let Some(w) = self.waker.take() {
             w.wake();
         }
@@ -481,8 +653,6 @@ impl ByteQueue {
 }
 
 /// Async stream bridging an established smoltcp TCP socket to a relay.
-/// Uses `PollSender` for proper waker-backed backpressure (no busy spin)
-/// and signals `tx_wake` on every queued chunk or shutdown.
 pub struct TunStream {
     from_stack: Arc<std::sync::Mutex<ByteQueue>>,
     to_stack: PollSender<Vec<u8>>,
@@ -504,13 +674,11 @@ impl AsyncRead for TunStream {
             return TaskPoll::Pending;
         }
         let n = q.q.len().min(buf.remaining());
-        let (a, b) = q.q.as_slices();
-        let first = n.min(a.len());
-        buf.put_slice(&a[..first]);
-        if first < n {
-            buf.put_slice(&b[..n - first]);
+        buf.put_slice(&q.q[..n]);
+        q.q.advance(n);
+        if q.q.is_empty() && q.q.capacity() > 64 * 1024 {
+            q.q = BytesMut::new();
         }
-        q.q.drain(..n);
         TaskPoll::Ready(Ok(()))
     }
 }
@@ -571,11 +739,7 @@ struct TcpFlow {
 
 struct UdpFlow {
     handle: SocketHandle,
-    /// datagrams from the app -> relay task (`None` for DNS-only flows)
-    to_relay: Option<mpsc::Sender<Vec<u8>>>,
-    /// persistent sender cloned for concurrent async DNS replies on this 4-tuple
-    from_relay_tx: Option<mpsc::Sender<(SocketAddr, Vec<u8>)>>,
-    /// datagrams from the relay -> stack
+    to_relay: mpsc::Sender<Vec<u8>>,
     from_relay: mpsc::Receiver<(SocketAddr, Vec<u8>)>,
     last_seen: Instant,
 }
@@ -629,12 +793,19 @@ pub async fn serve_fd(
     if dup_fd < 0 {
         return Err(io::Error::last_os_error().into());
     }
-    let async_fd = tokio::io::unix::AsyncFd::new(FdOwner(dup_fd))?;
+    // SAFETY: `dup_fd` is a freshly duplicated valid owned fd, and `OwnedFd`
+    // keeps it open for the entire lifetime of `async_fd`.
+    let async_fd = unsafe {
+        let owned = <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(dup_fd);
+        tokio::io::unix::AsyncFd::<std::os::fd::OwnedFd>::register(owned)
+            .map_err(|e| e.into_parts().1)?
+    };
 
     let mut phy = TunPhy {
         fd,
         mtu: opts.mtu,
         rx_queue: VecDeque::new(),
+        tx_buf: vec![0u8; opts.mtu.max(2048) + 4],
     };
     let start = Instant::now();
     let now_smol = || smoltcp::time::Instant::from_millis(start.elapsed().as_millis() as i64);
@@ -650,30 +821,30 @@ pub async fn serve_fd(
     let mut sockets = SocketSet::new(Vec::new());
     let mut tcp_flows: HashMap<FlowKey, TcpFlow> = HashMap::new();
     let mut udp_flows: HashMap<FlowKey, UdpFlow> = HashMap::new();
+    let (dns_reply_tx, mut dns_reply_rx) = mpsc::channel::<(SocketAddr, SocketAddr, Vec<u8>)>(256);
     let tx_wake = Arc::new(Notify::new());
     let mut last_maintenance = Instant::now();
+    let mut last_udp_reap = Instant::now();
     let mut read_buf = vec![0u8; 65535];
+    let mut closed_tcp: Vec<FlowKey> = Vec::new();
+    let mut expired_udp: Vec<FlowKey> = Vec::new();
 
     let mut shutdown_rx = opts.shutdown.take();
     let mut pending_packets: Vec<Vec<u8>> = Vec::new();
 
     loop {
-        if let Some(rx) = &shutdown_rx {
-            if *rx.borrow() {
-                info!("tun: shutdown requested");
-                break;
-            }
+        if let Some(rx) = &shutdown_rx
+            && *rx.borrow()
+        {
+            info!("tun: shutdown requested");
+            break;
         }
 
-        // Wait until TUN readable, relay produces outbound data/close,
-        // shutdown fires, or smoltcp's next timer / 20ms fallback elapses.
-        let poll_wait = iface
-            .poll_delay(now_smol(), &sockets)
-            .map(|d| {
-                Duration::from_micros(d.total_micros())
-                    .clamp(Duration::from_millis(1), Duration::from_millis(25))
-            })
-            .unwrap_or(Duration::from_millis(25));
+        // Only wake for active smoltcp timers; sleep indefinitely when idle with no flows.
+        let poll_wait = iface.poll_delay(now_smol(), &sockets).map(|d| {
+            Duration::from_micros(d.total_micros())
+                .clamp(Duration::from_millis(1), Duration::from_secs(1))
+        });
 
         pending_packets.clear();
         tokio::select! {
@@ -721,20 +892,34 @@ pub async fn serve_fd(
                 }
             }
             _ = tx_wake.notified() => {}
-            _ = tokio::time::sleep(poll_wait) => {}
+            _ = async {
+                match poll_wait {
+                    Some(d) => tokio::time::sleep(d).await,
+                    None if tcp_flows.is_empty() && udp_flows.is_empty() => {
+                        std::future::pending::<()>().await
+                    }
+                    None => tokio::time::sleep(Duration::from_secs(1)).await,
+                }
+            } => {}
             _ = wait_shutdown(&mut shutdown_rx) => {
                 info!("tun: shutdown signal received");
                 break;
             }
         }
 
+        // Write any completed async DNS replies straight onto the TUN fd.
+        while let Ok((dns_src, client_dst, resp)) = dns_reply_rx.try_recv() {
+            send_dns_reply(phy.fd, &mut phy.tx_buf, dns_src, client_dst, &resp);
+        }
+
         for pkt in pending_packets.drain(..) {
             dispatch_ingress(
-                &pkt,
+                pkt,
                 &mut phy,
                 &mut sockets,
                 &mut tcp_flows,
                 &mut udp_flows,
+                &dns_reply_tx,
                 &router,
                 &pool,
                 bandwidth,
@@ -744,11 +929,7 @@ pub async fn serve_fd(
         }
 
         // ---- pump app->stack channel data into TCP sockets in strict FIFO order
-        let keys: Vec<FlowKey> = tcp_flows.keys().cloned().collect();
-        for k in keys {
-            let Some(flow) = tcp_flows.get_mut(&k) else {
-                continue;
-            };
+        for flow in tcp_flows.values_mut() {
             let sock = sockets.get_mut::<TcpSocket>(flow.handle);
             while let Some(front) = flow.pending_tx.front() {
                 if !sock.can_send() {
@@ -808,21 +989,23 @@ pub async fn serve_fd(
             last_maintenance = Instant::now();
         }
 
-        // ---- TCP sockets -> app channels; close detection
-        let keys: Vec<FlowKey> = tcp_flows.keys().cloned().collect();
-        let mut closed_tcp = Vec::new();
-        for k in keys {
-            let Some(flow) = tcp_flows.get_mut(&k) else {
-                continue;
-            };
+        // ---- TCP sockets -> app channels (zero-copy recv closure); close detection
+        closed_tcp.clear();
+        for (&k, flow) in tcp_flows.iter_mut() {
             {
                 let sock = sockets.get_mut::<TcpSocket>(flow.handle);
                 let mut q = flow.from_stack.lock().unwrap();
                 while sock.can_recv() && q.q.len() <= (1 << 20) {
-                    let mut tmp = [0u8; 16384];
-                    match sock.recv_slice(&mut tmp) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => q.push(&tmp[..n]),
+                    let mut got = 0usize;
+                    let res = sock.recv(|slice| {
+                        if !slice.is_empty() {
+                            q.push(slice);
+                            got = slice.len();
+                        }
+                        (got, ())
+                    });
+                    if res.is_err() || got == 0 {
+                        break;
                     }
                 }
             }
@@ -836,7 +1019,7 @@ pub async fn serve_fd(
                 closed_tcp.push(k);
             }
         }
-        for k in closed_tcp {
+        for k in closed_tcp.drain(..) {
             if let Some(flow) = tcp_flows.remove(&k) {
                 flow.from_stack.lock().unwrap().close();
                 sockets.remove(flow.handle);
@@ -844,13 +1027,9 @@ pub async fn serve_fd(
             }
         }
 
-        // ---- UDP: relay channels both ways
-        let keys: Vec<FlowKey> = udp_flows.keys().cloned().collect();
+        // ---- UDP: relay channels both ways (exact-sized slice copy)
         let mut sent_udp = false;
-        for k in keys {
-            let Some(flow) = udp_flows.get_mut(&k) else {
-                continue;
-            };
+        for flow in udp_flows.values_mut() {
             let sock = sockets.get_mut::<UdpSocket>(flow.handle);
             while let Ok((back_src, data)) = flow.from_relay.try_recv() {
                 if sock.send_slice(&data, to_smoltcp_ep(back_src)).is_err() {
@@ -861,15 +1040,11 @@ pub async fn serve_fd(
                 }
             }
             while sock.can_recv() {
-                let mut tmp = vec![0u8; 65535];
-                match sock.recv_slice(&mut tmp) {
-                    Ok((n, _meta)) => {
-                        tmp.truncate(n);
+                match sock.recv() {
+                    Ok((slice, _meta)) => {
                         flow.last_seen = Instant::now();
-                        if let Some(tx) = &flow.to_relay {
-                            if tx.try_send(tmp).is_err() {
-                                break;
-                            }
+                        if flow.to_relay.try_send(slice.to_vec()).is_err() {
+                            break;
                         }
                     }
                     Err(_) => break,
@@ -880,16 +1055,20 @@ pub async fn serve_fd(
             iface.poll(now_smol(), &mut phy, &mut sockets);
         }
 
-        // Reap expired UDP flows AND remove their sockets from SocketSet.
-        let expired: Vec<FlowKey> = udp_flows
-            .iter()
-            .filter(|(_, f)| f.last_seen.elapsed() >= Duration::from_secs(30))
-            .map(|(k, _)| *k)
-            .collect();
-        for k in expired {
-            if let Some(f) = udp_flows.remove(&k) {
-                sockets.remove(f.handle);
-                debug!("tun: udp {k:?} reaped");
+        // Reap expired UDP flows at ~1 Hz instead of every packet batch.
+        if last_udp_reap.elapsed() >= Duration::from_secs(1) {
+            last_udp_reap = Instant::now();
+            expired_udp.clear();
+            for (&k, f) in &udp_flows {
+                if f.last_seen.elapsed() >= Duration::from_secs(30) {
+                    expired_udp.push(k);
+                }
+            }
+            for k in expired_udp.drain(..) {
+                if let Some(f) = udp_flows.remove(&k) {
+                    sockets.remove(f.handle);
+                    debug!("tun: udp {k:?} reaped");
+                }
             }
         }
     }
@@ -903,20 +1082,6 @@ pub async fn serve_fd(
         sockets.remove(flow.handle);
     }
     Ok(())
-}
-
-struct FdOwner(RawFd);
-impl std::os::unix::io::AsRawFd for FdOwner {
-    fn as_raw_fd(&self) -> RawFd {
-        self.0
-    }
-}
-impl Drop for FdOwner {
-    fn drop(&mut self) {
-        unsafe {
-            libc::close(self.0);
-        }
-    }
 }
 
 async fn wait_shutdown(rx: &mut Option<watch::Receiver<bool>>) {
@@ -942,27 +1107,28 @@ fn to_smoltcp_ep(a: SocketAddr) -> IpEndpoint {
     )
 }
 
-/// Snoop one inbound packet: feed smoltcp + create flows / spawn relays.
+/// Snoop one inbound packet (moved by value): feed smoltcp or handle DNS directly.
 #[allow(clippy::too_many_arguments)]
 fn dispatch_ingress(
-    pkt: &[u8],
+    pkt: Vec<u8>,
     phy: &mut TunPhy,
     sockets: &mut SocketSet,
     tcp_flows: &mut HashMap<FlowKey, TcpFlow>,
     udp_flows: &mut HashMap<FlowKey, UdpFlow>,
+    dns_reply_tx: &mpsc::Sender<(SocketAddr, SocketAddr, Vec<u8>)>,
     router: &TproxyRouter,
     pool: &crate::tunnel::ProxyPool,
     bandwidth: usize,
     opts: &TunServeOptions,
     tx_wake: &Arc<Notify>,
 ) {
-    let Some((src_ip, dst_ip, proto, off)) = parse_ip(pkt) else {
+    let Some((src_ip, dst_ip, proto, off)) = parse_ip(&pkt) else {
         return;
     };
     match proto {
         6 => {
             if pkt.len() < off + 20 {
-                phy.rx_queue.push_back(pkt.to_vec());
+                phy.rx_queue.push_back(pkt);
                 return;
             }
             let sport = u16::from_be_bytes([pkt[off], pkt[off + 1]]);
@@ -972,10 +1138,8 @@ fn dispatch_ingress(
                 SocketAddr::new(src_ip, sport),
                 SocketAddr::new(dst_ip, dport),
             );
-            // In FakeIP mode, drop Private DNS (DoT :853) with RST (no listener)
-            // so Android opportunistic Private DNS immediately uses VPN DNS :53.
-            if opts.drop_dot_853 && dport == 853 && opts.dns_mode == "fakeip" {
-                phy.rx_queue.push_back(pkt.to_vec());
+            if opts.drop_dot_853 && dport == 853 && opts.dns_mode == DnsMode::FakeIp {
+                phy.rx_queue.push_back(pkt);
                 return;
             }
             if flags & 0x12 == 0x02 && !tcp_flows.contains_key(&key) {
@@ -1000,13 +1164,13 @@ fn dispatch_ingress(
                     tx_wake: tx_wake.clone(),
                 };
                 debug!("tun: tcp flow {} -> {}", key.0, key.1);
-                if dport == 53 && opts.dns_mode != "off" {
+                if dport == 53 && opts.dns_mode != DnsMode::Off {
                     spawn_dns_tcp_relay(
                         stream,
                         dst_ip,
                         router.clone(),
                         pool.clone(),
-                        opts.dns_mode.clone(),
+                        opts.dns_mode,
                         opts.aaaa,
                         opts.v6_intercept,
                         opts.fakeip_filter.clone(),
@@ -1036,7 +1200,7 @@ fn dispatch_ingress(
                     },
                 );
             }
-            phy.rx_queue.push_back(pkt.to_vec());
+            phy.rx_queue.push_back(pkt);
         }
         17 => {
             if pkt.len() < off + 8 {
@@ -1052,9 +1216,17 @@ fn dispatch_ingress(
                 .get(off + 8..off + ulen.min(pkt.len() - off))
                 .unwrap_or(&[]);
 
-            if dport == 53 && opts.dns_mode != "off" {
+            if dport == 53 && opts.dns_mode != DnsMode::Off {
                 handle_dns_udp(
-                    sockets, udp_flows, key, src, dst, payload, router, pool, opts, tx_wake,
+                    phy,
+                    dns_reply_tx,
+                    src,
+                    dst,
+                    payload,
+                    router,
+                    pool,
+                    opts,
+                    tx_wake,
                 );
                 return;
             }
@@ -1077,15 +1249,15 @@ fn dispatch_ingress(
                     udp_flows,
                     &key,
                     dst,
-                    Some(to_relay_tx),
-                    None,
+                    opts.mtu,
+                    to_relay_tx,
                     from_relay_rx,
                 );
             }
             if let Some(f) = udp_flows.get_mut(&key) {
                 f.last_seen = Instant::now();
             }
-            phy.rx_queue.push_back(pkt.to_vec());
+            phy.rx_queue.push_back(pkt);
         }
         _ => {}
     }
@@ -1093,9 +1265,8 @@ fn dispatch_ingress(
 
 #[allow(clippy::too_many_arguments)]
 fn handle_dns_udp(
-    sockets: &mut SocketSet,
-    udp_flows: &mut HashMap<FlowKey, UdpFlow>,
-    key: FlowKey,
+    phy: &mut TunPhy,
+    dns_reply_tx: &mpsc::Sender<(SocketAddr, SocketAddr, Vec<u8>)>,
     src: SocketAddr,
     dst: SocketAddr,
     payload: &[u8],
@@ -1121,7 +1292,7 @@ fn handle_dns_udp(
 
     let sync_reply = if is_ts && (ts_dns_port != 0 || ts_proxy_fb) {
         None
-    } else if opts.dns_mode == "fakeip" && !is_filtered {
+    } else if opts.dns_mode == DnsMode::FakeIp && !is_filtered {
         match q.qtype {
             dns::proto::QTYPE_A => Some(dns::proto::build_a_response(
                 &q,
@@ -1150,55 +1321,28 @@ fn handle_dns_udp(
     };
 
     if let Some(resp) = sync_reply {
-        if !udp_flows.contains_key(&key) {
-            let (tx, rx) = mpsc::channel(32);
-            ensure_udp_flow(sockets, udp_flows, &key, dst, None, Some(tx), rx);
-        }
-        if let Some(f) = udp_flows.get_mut(&key) {
-            let sock = sockets.get_mut::<UdpSocket>(f.handle);
-            if sock.send_slice(&resp, to_smoltcp_ep(src)).is_err() {
-                warn!("tun: dns answer send failed");
-            }
-            f.last_seen = Instant::now();
-            tx_wake.notify_one();
-        }
+        send_dns_reply(phy.fd, &mut phy.tx_buf, dst, src, &resp);
         return;
     }
 
-    // Async DNS resolution (Tailscale MagicDNS, tunnel DNS, fakeip_filter, or non-A/AAAA).
-    // Reuse a single persistent channel per 4-tuple so parallel A/AAAA queries never drop replies.
-    let async_tx = if let Some(f) = udp_flows.get_mut(&key) {
-        f.last_seen = Instant::now();
-        if let Some(tx) = &f.from_relay_tx {
-            tx.clone()
-        } else {
-            let (tx, rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(32);
-            f.from_relay = rx;
-            f.from_relay_tx = Some(tx.clone());
-            tx
-        }
-    } else {
-        let (tx, rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(32);
-        ensure_udp_flow(sockets, udp_flows, &key, dst, None, Some(tx.clone()), rx);
-        tx
-    };
     let query = payload.to_vec();
     let dst_ip = dst.ip();
     let router = router.clone();
     let pool = pool.clone();
-    let dns_mode = opts.dns_mode.clone();
+    let dns_mode = opts.dns_mode;
     let aaaa = opts.aaaa;
     let v6_intercept = opts.v6_intercept;
     let fakeip_filter = opts.fakeip_filter.clone();
     let tailscale = opts.tailscale.clone();
     let wake = tx_wake.clone();
+    let reply_tx = dns_reply_tx.clone();
     tokio::spawn(async move {
         if let Ok(resp) = resolve_dns_async(
             query,
             dst_ip,
             &router,
             &pool,
-            &dns_mode,
+            dns_mode,
             aaaa,
             v6_intercept,
             &fakeip_filter,
@@ -1206,7 +1350,7 @@ fn handle_dns_udp(
         )
         .await
         {
-            let _ = async_tx.send((src, resp)).await;
+            let _ = reply_tx.send((dst, src, resp)).await;
             wake.notify_one();
         }
     });
@@ -1218,7 +1362,7 @@ async fn resolve_dns_async(
     dst_ip: IpAddr,
     router: &TproxyRouter,
     pool: &crate::tunnel::ProxyPool,
-    dns_mode: &str,
+    dns_mode: DnsMode,
     aaaa: dns::AaaaMode,
     v6_intercept: bool,
     fakeip_filter: &Arc<RwLock<Vec<String>>>,
@@ -1240,7 +1384,7 @@ async fn resolve_dns_async(
     if is_ts && ts_proxy_fb {
         return dns::query_once(pool.clone(), &query).await;
     }
-    if dns_mode == "fakeip" {
+    if dns_mode == DnsMode::FakeIp {
         dns::answer_fakeip(
             router.fake_map.clone(),
             aaaa,
@@ -1274,7 +1418,7 @@ fn spawn_dns_tcp_relay(
     dst_ip: IpAddr,
     router: TproxyRouter,
     pool: crate::tunnel::ProxyPool,
-    dns_mode: String,
+    dns_mode: DnsMode,
     aaaa: dns::AaaaMode,
     v6_intercept: bool,
     fakeip_filter: Arc<RwLock<Vec<String>>>,
@@ -1303,7 +1447,7 @@ fn spawn_dns_tcp_relay(
                 dst_ip,
                 &router,
                 &pool,
-                &dns_mode,
+                dns_mode,
                 aaaa,
                 v6_intercept,
                 &fakeip_filter,
@@ -1329,16 +1473,17 @@ fn ensure_udp_flow(
     udp_flows: &mut HashMap<FlowKey, UdpFlow>,
     key: &FlowKey,
     bind_dst: SocketAddr,
-    to_relay: Option<mpsc::Sender<Vec<u8>>>,
-    from_relay_tx: Option<mpsc::Sender<(SocketAddr, Vec<u8>)>>,
+    mtu: usize,
+    to_relay: mpsc::Sender<Vec<u8>>,
     from_relay: mpsc::Receiver<(SocketAddr, Vec<u8>)>,
 ) {
     if udp_flows.contains_key(key) {
         return;
     }
+    let buf_sz = (mtu.saturating_mul(16)).clamp(16 * 1024, 32 * 1024);
     let mut sock = UdpSocket::new(
-        PacketBuffer::new(vec![PacketMetadata::EMPTY; 16], vec![0u8; 65535 * 2]),
-        PacketBuffer::new(vec![PacketMetadata::EMPTY; 16], vec![0u8; 65535 * 2]),
+        PacketBuffer::new(vec![PacketMetadata::EMPTY; 16], vec![0u8; buf_sz]),
+        PacketBuffer::new(vec![PacketMetadata::EMPTY; 16], vec![0u8; buf_sz]),
     );
     if sock.bind(to_smoltcp_ep(bind_dst)).is_err() {
         warn!("tun: udp bind {bind_dst} failed");
@@ -1349,7 +1494,6 @@ fn ensure_udp_flow(
         UdpFlow {
             handle,
             to_relay,
-            from_relay_tx,
             from_relay,
             last_seen: Instant::now(),
         },
@@ -1541,7 +1685,7 @@ pub async fn dial_local_socks5(
 fn spawn_tcp_relay(
     key: FlowKey,
     stream: TunStream,
-    mut router: TproxyRouter,
+    router: TproxyRouter,
     pool: crate::tunnel::ProxyPool,
     bandwidth: usize,
     tailscale: Arc<RwLock<TailscaleBridgeState>>,
@@ -1561,7 +1705,7 @@ fn spawn_tcp_relay(
                     debug!("tun: relay {dst} via tailscale tsnet");
                     let proxy = Proxy::new(stream, remote, bandwidth)
                         .with_half_close_timeout(half_close)
-                        .with_label("tsnet");
+                        .with_role(RelayRole::Tsnet);
                     let _ = std::pin::pin!(proxy).await;
                 }
                 Err(e) => debug!("tun: relay {dst} tailscale failed: {e}"),
@@ -1572,7 +1716,7 @@ fn spawn_tcp_relay(
                     debug!("tun: relay {dst} tunneled");
                     let proxy = Proxy::new(stream, remote, bandwidth)
                         .with_half_close_timeout(half_close)
-                        .with_label("tun");
+                        .with_role(RelayRole::Tun);
                     let _ = std::pin::pin!(proxy).await;
                 }
                 Err(e) => debug!("tun: relay {dst} tunnel failed: {e}"),
@@ -1582,7 +1726,7 @@ fn spawn_tcp_relay(
                     debug!("tun: relay {dst} direct");
                     let proxy = Proxy::new(stream, remote, bandwidth)
                         .with_half_close_timeout(half_close)
-                        .with_label("tun");
+                        .with_role(RelayRole::Tun);
                     let _ = std::pin::pin!(proxy).await;
                 }
                 Err(e) => debug!("tun: relay {dst} direct failed: {e}"),
@@ -1754,15 +1898,7 @@ async fn relay_framed_udp<S>(
 }
 
 fn suffix_matches(domain: &str, entry: &str) -> bool {
-    let entry = entry
-        .trim_start_matches("*.")
-        .trim_start_matches('.')
-        .to_ascii_lowercase();
-    if entry.is_empty() {
-        return false;
-    }
-    let d = domain.to_ascii_lowercase();
-    d == entry || d.ends_with(&format!(".{entry}"))
+    crate::io_util::domain_suffix_match(domain, entry)
 }
 
 // ---------------------------------------------------------------- parsing
@@ -1910,11 +2046,11 @@ mod tests {
         let ts_dns_port = ts_dns.local_addr().unwrap().port();
         tokio::spawn(async move {
             let mut buf = vec![0u8; 2048];
-            if let Ok((n, from)) = ts_dns.recv_from(&mut buf).await {
-                if let Some(q) = dns::proto::parse_query(&buf[..n]) {
-                    let resp = dns::proto::build_a_response(&q, Ipv4Addr::new(100, 64, 0, 42));
-                    let _ = ts_dns.send_to(&resp, from).await;
-                }
+            if let Ok((n, from)) = ts_dns.recv_from(&mut buf).await
+                && let Some(q) = dns::proto::parse_query(&buf[..n])
+            {
+                let resp = dns::proto::build_a_response(&q, Ipv4Addr::new(100, 64, 0, 42));
+                let _ = ts_dns.send_to(&resp, from).await;
             }
         });
 
@@ -2067,5 +2203,35 @@ mod tests {
         let mut got = vec![rx.recv().await.unwrap().1[0], rx.recv().await.unwrap().1[0]];
         got.sort();
         assert_eq!(got, vec![1, 2]);
+    }
+
+    #[test]
+    fn write_udp_reply_packet_builds_valid_v4_and_v6_headers() {
+        let mut out = [0u8; 256];
+        let src4: SocketAddr = "198.18.255.253:53".parse().unwrap();
+        let dst4: SocketAddr = "198.18.255.254:40001".parse().unwrap();
+        let n4 = write_udp_reply_packet(&mut out, src4, dst4, b"hello").unwrap();
+        #[cfg(target_os = "macos")]
+        let off = 4;
+        #[cfg(not(target_os = "macos"))]
+        let off = 0;
+        assert_eq!(n4, off + 20 + 8 + 5);
+        assert_eq!(out[off] >> 4, 4);
+        assert_eq!(out[off + 9], 17);
+        assert_eq!(internet_checksum(&[&out[off..off + 20]]), 0);
+        assert_eq!(&out[off + 28..n4], b"hello");
+
+        let src6: SocketAddr = "[fc00::53]:53".parse().unwrap();
+        let dst6: SocketAddr = "[fc00::1]:50001".parse().unwrap();
+        let n6 = write_udp_reply_packet(&mut out, src6, dst6, b"dns6!").unwrap();
+        assert_eq!(n6, off + 40 + 8 + 5);
+        assert_eq!(out[off] >> 4, 6);
+        assert_eq!(out[off + 6], 17);
+        assert_ne!(
+            &out[off + 46..off + 48],
+            &[0, 0],
+            "IPv6 UDP checksum required"
+        );
+        assert_eq!(&out[off + 48..n6], b"dns6!");
     }
 }

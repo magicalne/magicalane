@@ -1,27 +1,12 @@
 //! Routing engine: first-match rule evaluation at connection time.
-//!
-//! Every inbound connection (SOCKS5/HTTP, TCP via tproxy/tun, UDP via
-//! the relay) asks the engine where to go:
-//!
-//!   `Proxy`  → through the tunnel pool (server-side resolution);
-//!              a named rule target (`action = "work"`) pins the
-//!              connection to that server or proxy group
-//!   `Direct` → DirectConnector (local resolution + direct connect)
-//!
-//! Rules are evaluated top to bottom; first match wins; `default`
-//! catches the rest (also nameable: `default = "auto"` selects a
-//! group for unmatched traffic). Rule types: `domain_suffix`
-//! (label-aligned wildcard; a leading `*.` is accepted and stripped),
-//! `domain` (exact), `domain_keyword` (substring), `ip_cidr` (v4+v6),
-//! `list_file` (suffix list loaded at startup, Loyalsoldier/v2ray
-//! format: one domain per line, `#` comments, optional `domain:`
-//! prefix treated as suffix).
 
-use std::{collections::HashSet, net::IpAddr};
+use std::{
+    collections::{HashMap, HashSet},
+    net::IpAddr,
+    sync::{Arc, RwLock},
+};
 
-use std::sync::Arc;
-
-use crate::config::RoutingSpec;
+use crate::{config::RoutingSpec, io_util::normalize_domain_into};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
@@ -52,8 +37,6 @@ impl Decision {
     }
 }
 
-/// Parse an action string: "direct", "proxy", or a server/group name
-/// (any other word — treated as a named tunnel target).
 fn parse_action(name: &str) -> Decision {
     match name {
         "direct" | "" => Decision::direct(),
@@ -75,176 +58,199 @@ pub enum Target<'a> {
 #[derive(Debug)]
 enum Matcher {
     /// Label-aligned suffix: `qq.com` matches `weixin.qq.com`, not `notqq.com`.
-    DomainSuffix(HashSet<String>),
+    DomainSuffix(HashSet<Box<str>>),
     /// Exact match (case-insensitive).
-    DomainExact(HashSet<String>),
+    DomainExact(HashSet<Box<str>>),
     /// Substring match (case-insensitive).
-    DomainKeyword(HashSet<String>),
+    DomainKeyword(Box<[Box<str>]>),
     /// CIDR ranges for real-IP connections.
     IpCidr(IpRanges),
     /// Country-code CIDR set (`<geoip_dir>/<cc>.txt`).
     GeoIp(IpRanges),
-    /// Remote provider list (hot-swappable): domains + CIDRs.
+    /// Remote provider list (hot-swappable, precompiled CIDRs + domains).
     Provider {
-        name: String,
-        set: std::sync::Arc<std::sync::RwLock<LoadedList>>,
+        name: Box<str>,
+        set: Arc<RwLock<LoadedList>>,
     },
 }
 
-/// Sorted, merged u128 intervals covering both address families
-/// (v4 zero-extended; v4 and v6 ranges never collide). Binary search.
+/// Sorted, merged intervals split by address family for cache-dense binary search:
+/// IPv4 spans are 8 bytes each; IPv6 spans are 32 bytes each.
 #[derive(Debug, Default)]
 pub struct IpRanges {
-    /// (start, end) inclusive, sorted, non-overlapping.
-    spans: Vec<(u128, u128)>,
+    v4: Vec<(u32, u32)>,
+    v6: Vec<(u128, u128)>,
 }
 
 impl IpRanges {
     pub fn from_cidrs(cidrs: &[(IpAddr, u8)]) -> Self {
-        let mut spans: Vec<(u128, u128)> = cidrs
-            .iter()
-            .map(|&(addr, len)| {
-                let bits = ip_to_u128(addr); // v4 zero-extends into low 32 bits
-                let mask = family_mask(addr, len);
-                // host part must stay inside the family width: inverting
-                // a zero-extended v4 mask would set every high bit and
-                // make the span cover all larger addresses.
-                let family = family_all_ones(addr);
-                (bits & mask, bits | (!mask & family))
-            })
-            .collect();
-        spans.sort_unstable();
-        let mut merged: Vec<(u128, u128)> = Vec::with_capacity(spans.len());
-        for (start, end) in spans {
-            match merged.last_mut() {
-                Some((_, last_end)) if start <= *last_end + 1 => {
-                    *last_end = (*last_end).max(end);
+        let mut v4_raw = Vec::new();
+        let mut v6_raw = Vec::new();
+        for &(addr, len) in cidrs {
+            match addr {
+                IpAddr::V4(ip) => {
+                    let bits = u32::from(ip);
+                    let mask = if len == 0 {
+                        0
+                    } else if len >= 32 {
+                        u32::MAX
+                    } else {
+                        u32::MAX << (32 - len)
+                    };
+                    v4_raw.push((bits & mask, bits | !mask));
                 }
-                _ => merged.push((start, end)),
+                IpAddr::V6(ip) => {
+                    let bits = u128::from(ip);
+                    let mask = if len == 0 {
+                        0
+                    } else if len >= 128 {
+                        u128::MAX
+                    } else {
+                        u128::MAX << (128 - len)
+                    };
+                    v6_raw.push((bits & mask, bits | !mask));
+                }
             }
         }
-        Self { spans: merged }
+        Self {
+            v4: merge_u32(v4_raw),
+            v6: merge_u128(v6_raw),
+        }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.spans.is_empty()
+        self.v4.is_empty() && self.v6.is_empty()
     }
 
     pub fn len(&self) -> usize {
-        self.spans.len()
+        self.v4.len() + self.v6.len()
     }
 
+    #[inline]
     pub fn contains(&self, ip: IpAddr) -> bool {
-        let bits = ip_to_u128(ip);
-        match self.spans.partition_point(|&(start, _)| start <= bits) {
-            0 => false,
-            i => {
-                let (start, end) = self.spans[i - 1];
-                bits >= start && bits <= end
+        match ip {
+            IpAddr::V4(v4) => {
+                let bits = u32::from(v4);
+                match self.v4.partition_point(|&(start, _)| start <= bits) {
+                    0 => false,
+                    i => {
+                        let (start, end) = self.v4[i - 1];
+                        bits >= start && bits <= end
+                    }
+                }
+            }
+            IpAddr::V6(v6) => {
+                let bits = u128::from(v6);
+                match self.v6.partition_point(|&(start, _)| start <= bits) {
+                    0 => false,
+                    i => {
+                        let (start, end) = self.v6[i - 1];
+                        bits >= start && bits <= end
+                    }
+                }
             }
         }
     }
 }
 
-fn ip_to_u128(ip: IpAddr) -> u128 {
-    match ip {
-        IpAddr::V4(v4) => u32::from(v4) as u128,
-        IpAddr::V6(v6) => u128::from(v6),
-    }
-}
-
-/// Family-aware prefix mask: v4 lengths apply to the low 32 bits
-/// (zero-extended), v6 lengths to all 128.
-fn family_all_ones(addr: IpAddr) -> u128 {
-    match addr {
-        IpAddr::V4(_) => 0xFFFF_FFFF,
-        IpAddr::V6(_) => u128::MAX,
-    }
-}
-
-fn family_mask(addr: IpAddr, len: u8) -> u128 {
-    match addr {
-        IpAddr::V4(_) => {
-            if len >= 32 {
-                u128::MAX
-            } else if len == 0 {
-                0
-            } else {
-                ((u32::MAX << (32 - len)) as u128) & 0xFFFF_FFFF
+fn merge_u32(mut spans: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    spans.sort_unstable();
+    let mut merged: Vec<(u32, u32)> = Vec::with_capacity(spans.len());
+    for (start, end) in spans {
+        match merged.last_mut() {
+            Some((_, last_end)) if start <= last_end.saturating_add(1) => {
+                *last_end = (*last_end).max(end);
             }
-        }
-        IpAddr::V6(_) => {
-            if len == 0 {
-                0
-            } else {
-                u128::MAX << (128 - len)
-            }
+            _ => merged.push((start, end)),
         }
     }
+    merged
+}
+
+fn merge_u128(mut spans: Vec<(u128, u128)>) -> Vec<(u128, u128)> {
+    spans.sort_unstable();
+    let mut merged: Vec<(u128, u128)> = Vec::with_capacity(spans.len());
+    for (start, end) in spans {
+        match merged.last_mut() {
+            Some((_, last_end)) if start <= last_end.saturating_add(1) => {
+                *last_end = (*last_end).max(end);
+            }
+            _ => merged.push((start, end)),
+        }
+    }
+    merged
 }
 
 #[derive(Debug)]
 struct Rule {
     matcher: Matcher,
-    outcome: std::sync::Arc<Decision>,
+    outcome: Decision,
+}
+
+#[derive(Debug)]
+struct CompiledRules {
+    rules: Box<[Rule]>,
+    default: Decision,
 }
 
 #[derive(Debug)]
 pub struct RoutingEngine {
-    inner: std::sync::Arc<std::sync::RwLock<Vec<Rule>>>,
-    default: std::sync::Arc<std::sync::RwLock<Decision>>,
-    /// Live provider sets (name -> swappable content).
-    providers: std::sync::Arc<
-        std::sync::RwLock<
-            std::collections::HashMap<String, std::sync::Arc<std::sync::RwLock<LoadedList>>>,
-        >,
-    >,
+    compiled: RwLock<Arc<CompiledRules>>,
+    providers: RwLock<HashMap<Box<str>, Arc<RwLock<LoadedList>>>>,
 }
 
 impl RoutingEngine {
-    /// Build from parsed config. `list_file` paths are resolved relative
-    /// to nothing special — absolute paths expected (same as certs).
     pub fn from_config(cfg: &RoutingSpec) -> std::io::Result<Self> {
         let engine = Self {
-            inner: std::sync::Arc::new(std::sync::RwLock::new(Vec::new())),
-            default: std::sync::Arc::new(std::sync::RwLock::new(Decision::proxy())),
-            providers: std::sync::Arc::new(
-                std::sync::RwLock::new(std::collections::HashMap::new()),
-            ),
+            compiled: RwLock::new(Arc::new(CompiledRules {
+                rules: Box::new([]),
+                default: Decision::proxy(),
+            })),
+            providers: RwLock::new(HashMap::new()),
         };
         engine.reload(cfg)?;
         Ok(engine)
     }
 
-    /// Rebuild all rules from a (possibly new) config. Provider sets
-    /// keep their live content when the provider name already exists.
     pub fn reload(&self, cfg: &RoutingSpec) -> std::io::Result<()> {
         let mut rules = Vec::new();
         for r in &cfg.rule {
-            let outcome =
-                std::sync::Arc::new(parse_action(r.action.as_deref().unwrap_or("direct")));
+            let outcome = parse_action(r.action.as_deref().unwrap_or("direct"));
             if let Some(suffixes) = &r.domain_suffix {
                 rules.push(Rule {
-                    matcher: Matcher::DomainSuffix(suffixes.iter().map(|s| normalize(s)).collect()),
+                    matcher: Matcher::DomainSuffix(
+                        suffixes
+                            .iter()
+                            .map(|s| normalize_owned(s).into_boxed_str())
+                            .collect(),
+                    ),
                     outcome: outcome.clone(),
                 });
             }
             if let Some(exact) = &r.domain {
                 rules.push(Rule {
-                    matcher: Matcher::DomainExact(exact.iter().map(|s| normalize(s)).collect()),
+                    matcher: Matcher::DomainExact(
+                        exact
+                            .iter()
+                            .map(|s| normalize_owned(s).into_boxed_str())
+                            .collect(),
+                    ),
                     outcome: outcome.clone(),
                 });
             }
             if let Some(keywords) = &r.domain_keyword {
                 rules.push(Rule {
                     matcher: Matcher::DomainKeyword(
-                        keywords.iter().map(|s| normalize(s)).collect(),
+                        keywords
+                            .iter()
+                            .map(|s| normalize_owned(s).into_boxed_str())
+                            .collect(),
                     ),
                     outcome: outcome.clone(),
                 });
             }
             if let Some(cidrs) = &r.ip_cidr {
-                let mut parsed = Vec::new();
+                let mut parsed = Vec::with_capacity(cidrs.len());
                 for c in cidrs {
                     parsed.push(parse_cidr(c)?);
                 }
@@ -257,13 +263,13 @@ impl RoutingEngine {
                 let dir = cfg.geoip_dir.as_deref().unwrap_or("/etc/magicalane/geoip");
                 let path = format!("{dir}/{}.txt", cc.to_ascii_lowercase());
                 let loaded = load_list_file(&path)?;
-                if loaded.cidrs.is_empty() {
+                if loaded.ranges.is_empty() {
                     log::warn!(
                         "routing: geoip {cc:?} has no ranges ({path} missing or empty) - rule inert"
                     );
                 }
                 rules.push(Rule {
-                    matcher: Matcher::GeoIp(IpRanges::from_cidrs(&loaded.cidrs)),
+                    matcher: Matcher::GeoIp(loaded.ranges),
                     outcome: outcome.clone(),
                 });
             }
@@ -275,40 +281,36 @@ impl RoutingEngine {
                         outcome: outcome.clone(),
                     });
                 }
-                if !loaded.cidrs.is_empty() {
+                if !loaded.ranges.is_empty() {
                     rules.push(Rule {
-                        matcher: Matcher::IpCidr(IpRanges::from_cidrs(&loaded.cidrs)),
+                        matcher: Matcher::IpCidr(loaded.ranges),
                         outcome: outcome.clone(),
                     });
                 }
             }
         }
-        // Providers: rule per provider; content fetched asynchronously
-        // (starts empty, fills in once the first fetch lands).
         for p in &cfg.provider {
+            let key: Box<str> = p.name.clone().into_boxed_str();
             let set = {
                 let mut provs = self.providers.write().unwrap();
                 provs
-                    .entry(p.name.clone())
-                    .or_insert_with(|| {
-                        std::sync::Arc::new(std::sync::RwLock::new(LoadedList::default()))
-                    })
+                    .entry(key.clone())
+                    .or_insert_with(|| Arc::new(RwLock::new(LoadedList::default())))
                     .clone()
             };
             rules.push(Rule {
-                matcher: Matcher::Provider {
-                    name: p.name.clone(),
-                    set,
-                },
-                outcome: std::sync::Arc::new(parse_action(p.action.as_deref().unwrap_or("direct"))),
+                matcher: Matcher::Provider { name: key, set },
+                outcome: parse_action(p.action.as_deref().unwrap_or("direct")),
             });
         }
-        *self.inner.write().unwrap() = rules;
-        *self.default.write().unwrap() = parse_action(cfg.default.as_deref().unwrap_or("proxy"));
+        let next = Arc::new(CompiledRules {
+            rules: rules.into_boxed_slice(),
+            default: parse_action(cfg.default.as_deref().unwrap_or("proxy")),
+        });
+        *self.compiled.write().unwrap() = next;
         Ok(())
     }
 
-    /// Swap a provider's content atomically (hot rule update).
     pub fn update_provider(&self, name: &str, text: &str) {
         let parsed = parse_list_content(text);
         let provs = self.providers.read().unwrap();
@@ -316,26 +318,24 @@ impl RoutingEngine {
             let mut guard = set.write().unwrap();
             *guard = parsed;
             log::info!(
-                "routing: provider {name:?} updated ({} domains, {} cidrs)",
+                "routing: provider {name:?} updated ({} domains, {} cidr spans)",
                 guard.domains.len(),
-                guard.cidrs.len()
+                guard.ranges.len()
             );
         }
     }
 
-    /// A pass-through engine: everything → default (used when no
-    /// `[routing]` section exists).
     pub fn all(action: Action) -> Self {
-        let decision = match action {
+        let default = match action {
             Action::Proxy => Decision::proxy(),
             Action::Direct => Decision::direct(),
         };
         Self {
-            inner: std::sync::Arc::new(std::sync::RwLock::new(Vec::new())),
-            default: std::sync::Arc::new(std::sync::RwLock::new(decision)),
-            providers: std::sync::Arc::new(
-                std::sync::RwLock::new(std::collections::HashMap::new()),
-            ),
+            compiled: RwLock::new(Arc::new(CompiledRules {
+                rules: Box::new([]),
+                default,
+            })),
+            providers: RwLock::new(HashMap::new()),
         }
     }
 
@@ -347,74 +347,75 @@ impl RoutingEngine {
     }
 
     fn decide_domain(&self, domain: &str) -> Decision {
-        let d = normalize(domain);
-        let rules = self.inner.read().unwrap();
-        for rule in rules.iter() {
+        let mut stack = [0u8; 255];
+        let owned;
+        let d = match normalize_domain_into(domain, &mut stack) {
+            Some(s) => s,
+            None => {
+                owned = normalize_owned(domain);
+                owned.as_str()
+            }
+        };
+        let compiled = self.compiled.read().unwrap().clone();
+        for rule in compiled.rules.iter() {
             match &rule.matcher {
                 Matcher::DomainSuffix(set) => {
-                    if suffix_match(&d, set) {
-                        return (*rule.outcome).clone();
+                    if suffix_match(d, set) {
+                        return rule.outcome.clone();
                     }
                 }
                 Matcher::DomainExact(set) => {
-                    if set.contains(&d) {
-                        return (*rule.outcome).clone();
+                    if set.contains(d) {
+                        return rule.outcome.clone();
                     }
                 }
-                Matcher::DomainKeyword(set) => {
-                    if set.iter().any(|k| d.contains(k.as_str())) {
-                        return (*rule.outcome).clone();
+                Matcher::DomainKeyword(list) => {
+                    if list.iter().any(|k| d.contains(k.as_ref())) {
+                        return rule.outcome.clone();
                     }
                 }
                 Matcher::Provider { name, set } => {
                     let guard = set.read().unwrap();
-                    if !guard.domains.is_empty() && suffix_match(&d, &guard.domains) {
+                    if !guard.domains.is_empty() && suffix_match(d, &guard.domains) {
                         log::debug!("routing: matched provider {name} for {d}");
-                        return (*rule.outcome).clone();
+                        return rule.outcome.clone();
                     }
                 }
-                Matcher::IpCidr(_) | Matcher::GeoIp(_) => {} // IP-only matchers
+                Matcher::IpCidr(_) | Matcher::GeoIp(_) => {}
             }
         }
-        self.default.read().unwrap().clone()
+        compiled.default.clone()
     }
 
     fn decide_ip(&self, ip: IpAddr) -> Decision {
-        let rules = self.inner.read().unwrap();
-        for rule in rules.iter() {
+        let compiled = self.compiled.read().unwrap().clone();
+        for rule in compiled.rules.iter() {
             match &rule.matcher {
                 Matcher::IpCidr(r) | Matcher::GeoIp(r) if r.contains(ip) => {
-                    return (*rule.outcome).clone();
+                    return rule.outcome.clone();
                 }
                 Matcher::Provider { name, set } => {
                     let guard = set.read().unwrap();
-                    if !guard.cidrs.is_empty() {
-                        // provider CIDRs are compiled on the fly per
-                        // lookup only if present (usually domain lists)
-                        let ranges = IpRanges::from_cidrs(&guard.cidrs);
-                        if ranges.contains(ip) {
-                            log::debug!("routing: matched provider {name} for {ip}");
-                            return (*rule.outcome).clone();
-                        }
+                    if guard.ranges.contains(ip) {
+                        log::debug!("routing: matched provider {name} for {ip}");
+                        return rule.outcome.clone();
                     }
                 }
                 _ => {}
             }
         }
-        self.default.read().unwrap().clone()
+        compiled.default.clone()
     }
 }
 
-/// Normalize a domain-ish config token: lowercase, strip a leading
-/// dot, and accept wildcard syntax (`*.example.com` == `example.com`
-/// suffix semantics; a bare `*` is dropped by callers who need it).
-fn normalize(s: &str) -> String {
-    let s = s.trim_start_matches('.').to_ascii_lowercase();
-    s.strip_prefix("*.").unwrap_or(&s).to_string()
+fn normalize_owned(s: &str) -> String {
+    let s = s.trim_start_matches('.').trim_end_matches('.');
+    let s = s.strip_prefix("*.").unwrap_or(s).trim_start_matches('.');
+    s.to_ascii_lowercase()
 }
 
-/// Label-aligned suffix match against a set.
-fn suffix_match(domain: &str, set: &HashSet<String>) -> bool {
+#[inline]
+fn suffix_match(domain: &str, set: &HashSet<Box<str>>) -> bool {
     if set.contains(domain) {
         return true;
     }
@@ -428,7 +429,6 @@ fn suffix_match(domain: &str, set: &HashSet<String>) -> bool {
     false
 }
 
-/// Parse `a.b.c/len` or bare `a.b.c` (host) into (addr, prefix).
 fn parse_cidr(s: &str) -> std::io::Result<(IpAddr, u8)> {
     let (addr_str, len_str) = match s.split_once('/') {
         Some((a, l)) => (a, Some(l)),
@@ -453,12 +453,11 @@ fn parse_cidr(s: &str) -> std::io::Result<(IpAddr, u8)> {
     Ok((addr, len))
 }
 
-/// A loaded list file: domain suffixes and/or CIDR ranges, auto-detected
-/// per line (lines with `/` parse as CIDRs, everything else as domains).
+/// A loaded list file: domain suffixes and precompiled CIDR ranges.
 #[derive(Debug, Default)]
 pub struct LoadedList {
-    domains: HashSet<String>,
-    cidrs: Vec<(IpAddr, u8)>,
+    domains: HashSet<Box<str>>,
+    ranges: IpRanges,
 }
 
 fn load_list_file(path: &str) -> std::io::Result<LoadedList> {
@@ -466,40 +465,39 @@ fn load_list_file(path: &str) -> std::io::Result<LoadedList> {
     Ok(parse_list_content(&text))
 }
 
-/// Parse list content: domains and/or CIDRs, auto-detected per line.
 pub fn parse_list_content(text: &str) -> LoadedList {
-    let mut out = LoadedList::default();
+    let mut domains = HashSet::new();
+    let mut cidrs = Vec::new();
     for line in text.lines() {
         let line = line.split('#').next().unwrap_or("").trim();
         if line.is_empty() {
             continue;
         }
-        // CIDR line: contains '/' (bare IPs also accepted via /32,//128).
         if line.contains('/') {
             match parse_cidr(line) {
-                Ok(cidr) => out.cidrs.push(cidr),
+                Ok(cidr) => cidrs.push(cidr),
                 Err(e) => log::warn!("routing: skipping bad cidr {line:?}: {e}"),
             }
             continue;
         }
-        // Accept `domain:example.com`, `full:example.com` (treated as
-        // suffix — apex suffix covers subdomains, the common intent),
-        // and bare `example.com`.
         let dom = line
             .strip_prefix("domain:")
             .or_else(|| line.strip_prefix("full:"))
             .unwrap_or(line);
         if !dom.is_empty() {
-            out.domains.insert(normalize(dom));
+            domains.insert(normalize_owned(dom).into_boxed_str());
         }
     }
-    out
+    LoadedList {
+        domains,
+        ranges: IpRanges::from_cidrs(&cidrs),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{RoutingRule, RoutingSpec};
+    use crate::config::{ProviderSpec, RoutingRule, RoutingSpec};
 
     fn spec(rules: Vec<RoutingRule>, default: Option<&str>) -> RoutingSpec {
         RoutingSpec {
@@ -524,8 +522,8 @@ mod tests {
 
     #[test]
     fn suffix_match_label_aligned() {
-        let mut set = HashSet::new();
-        set.insert("qq.com".to_string());
+        let mut set: HashSet<Box<str>> = HashSet::new();
+        set.insert("qq.com".into());
         assert!(suffix_match("qq.com", &set));
         assert!(suffix_match("weixin.qq.com", &set));
         assert!(!suffix_match("notqq.com", &set));
@@ -559,19 +557,60 @@ mod tests {
         let loaded = load_list_file(path.to_str().unwrap()).unwrap();
         assert_eq!(loaded.domains.len(), 2);
         assert!(loaded.domains.contains("baidu.com"));
-        let ranges = IpRanges::from_cidrs(&loaded.cidrs);
-        assert_eq!(loaded.cidrs.len(), 3, "bad line skipped");
-        assert!(ranges.contains("1.0.1.53".parse::<IpAddr>().unwrap()));
-        assert!(ranges.contains("1.0.3.99".parse::<IpAddr>().unwrap())); // /23 merge neighbor
-        assert!(ranges.contains("240e:1::1".parse::<IpAddr>().unwrap()));
-        assert!(!ranges.contains("240f::1".parse::<IpAddr>().unwrap()));
+        assert_eq!(
+            loaded.ranges.len(),
+            2,
+            "adjacent v4 CIDRs merge + 1 v6 span; bad line skipped"
+        );
+        assert!(
+            loaded
+                .ranges
+                .contains("1.0.1.53".parse::<IpAddr>().unwrap())
+        );
+        assert!(
+            loaded
+                .ranges
+                .contains("1.0.3.99".parse::<IpAddr>().unwrap())
+        );
+        assert!(
+            loaded
+                .ranges
+                .contains("240e:1::1".parse::<IpAddr>().unwrap())
+        );
+        assert!(!loaded.ranges.contains("240f::1".parse::<IpAddr>().unwrap()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Real-world snapshot from gaoyifan/china-operator-ip (the ranges
-    /// covering AliDNS/114DNS/Baidu/ChinaTelecom/Unicom + their v6
-    /// allocations). Asserts the geoip pipeline against REAL China
-    /// allocations, not synthetic ranges.
+    #[test]
+    fn provider_cidrs_are_precompiled_and_match() {
+        let cfg = RoutingSpec {
+            default: Some("proxy".into()),
+            provider: vec![ProviderSpec {
+                name: "cn".into(),
+                url: "http://invalid".into(),
+                interval: None,
+                via: None,
+                action: Some("direct".into()),
+            }],
+            ..Default::default()
+        };
+        let engine = RoutingEngine::from_config(&cfg).unwrap();
+        engine.update_provider("cn", "1.0.1.0/24\n240e::/32\nbaidu.com\n");
+        assert_eq!(
+            engine.decide(Target::Ip("1.0.1.42".parse().unwrap())),
+            direct()
+        );
+        assert_eq!(
+            engine.decide(Target::Ip("240e::1".parse().unwrap())),
+            direct()
+        );
+        assert_eq!(
+            engine.decide(Target::Ip("8.8.8.8".parse().unwrap())),
+            proxy()
+        );
+        assert_eq!(engine.decide(Target::Domain("map.BAIDU.com.")), direct());
+    }
+
     #[test]
     fn geoip_real_china_snapshot() {
         let path = concat!(
@@ -580,36 +619,33 @@ mod tests {
         );
         let loaded = load_list_file(path).expect("snapshot fixture");
         assert!(loaded.domains.is_empty(), "pure CIDR file");
-        let ranges = IpRanges::from_cidrs(&loaded.cidrs);
-        assert!(ranges.len() >= 9);
+        assert!(loaded.ranges.len() >= 9);
 
-        // Known China addresses (must classify as CN):
         for cn in [
-            "223.5.5.5",       // AliDNS
-            "114.114.114.114", // 114DNS (Jiangsu)
-            "39.156.69.79",    // baidu.com
-            "180.76.76.76",    // Baidu DNS
-            "119.29.29.29",    // DNSPod (Tencent)
-            "202.96.209.133",  // Shanghai Telecom
-            "240e:1::1",       // China Telecom v6
-            "2408:8000::1",    // China Unicom v6
-            "2001:250::1",     // CERNET
+            "223.5.5.5",
+            "114.114.114.114",
+            "39.156.69.79",
+            "180.76.76.76",
+            "119.29.29.29",
+            "202.96.209.133",
+            "240e:1::1",
+            "2408:8000::1",
+            "2001:250::1",
         ] {
             assert!(
-                ranges.contains(cn.parse::<IpAddr>().unwrap()),
+                loaded.ranges.contains(cn.parse::<IpAddr>().unwrap()),
                 "{cn} should be in the real China snapshot"
             );
         }
-        // Known non-China (must not):
         for not_cn in [
             "8.8.8.8",
             "1.1.1.1",
-            "104.244.42.1", // twitter
-            "2606:4700::1", // cloudflare v6
-            "2a00:1450::1", // google v6
+            "104.244.42.1",
+            "2606:4700::1",
+            "2a00:1450::1",
         ] {
             assert!(
-                !ranges.contains(not_cn.parse::<IpAddr>().unwrap()),
+                !loaded.ranges.contains(not_cn.parse::<IpAddr>().unwrap()),
                 "{not_cn} must NOT be in the China snapshot"
             );
         }
@@ -617,7 +653,6 @@ mod tests {
 
     #[test]
     fn adjacent_spans_merge() {
-        // 10.0.0.0/24 + 10.0.1.0/24 are contiguous -> one span
         let ranges = IpRanges::from_cidrs(&[
             parse_cidr("10.0.1.0/24").unwrap(),
             parse_cidr("10.0.0.0/24").unwrap(),
@@ -641,9 +676,8 @@ mod tests {
             ..Default::default()
         };
         let engine = RoutingEngine::from_config(&spec(vec![r1, r2], Some("proxy"))).unwrap();
-        assert_eq!(engine.decide(Target::Domain("weixin.qq.com")), proxy()); // default
-        assert_eq!(engine.decide(Target::Domain("map.baidu.com")), direct()); // rule 1
-        // rule 1 already matched suffix baidu.com -> Direct (first match)
+        assert_eq!(engine.decide(Target::Domain("weixin.qq.com")), proxy());
+        assert_eq!(engine.decide(Target::Domain("map.baidu.com")), direct());
         assert_eq!(engine.decide(Target::Domain("baidu.com")), direct());
         assert_eq!(engine.decide(Target::Domain("twitter.com")), proxy());
         assert_eq!(
@@ -655,8 +689,6 @@ mod tests {
     #[test]
     fn named_target_and_wildcard_syntax() {
         let r1 = RoutingRule {
-            // wildcard syntax accepted: "*.corp.example.com" behaves as
-            // suffix "corp.example.com" (matches subdomains AND apex)
             domain_suffix: Some(vec!["*.corp.example.com".into()]),
             action: Some("work".into()),
             ..Default::default()
@@ -679,7 +711,6 @@ mod tests {
         );
         let d = engine.decide(Target::Domain("fedora-mirror.example.net"));
         assert_eq!(d.server.as_deref(), Some("mirror-pool"));
-        // named default
         let d = engine.decide(Target::Domain("plain.example.org"));
         assert_eq!(d.action, Action::Proxy);
         assert_eq!(d.server.as_deref(), Some("auto-pool"));
@@ -716,7 +747,7 @@ mod tests {
         assert!(loaded.domains.contains("exact.example"));
         assert!(loaded.domains.contains("qq.com"));
         assert_eq!(loaded.domains.len(), 4);
-        assert!(loaded.cidrs.is_empty());
+        assert!(loaded.ranges.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

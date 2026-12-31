@@ -84,7 +84,7 @@ async fn blackhole() -> std::io::Result<std::net::SocketAddr> {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn kcp_session_fd_lifecycle() -> anyhow::Result<()> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    lib::install_default_crypto_provider();
 
     // ============================================================
     // Phase A — two connects that time out inside the connector (10s
@@ -103,9 +103,9 @@ async fn kcp_session_fd_lifecycle() -> anyhow::Result<()> {
     let target = lib::socks5::proto::Addr::SocketAddr("127.0.0.1:80".parse().unwrap());
 
     for i in 0..2 {
-        let mut c = connector.clone();
         let started = std::time::Instant::now();
-        let res = tokio::time::timeout(Duration::from_secs(15), c.connect(target.clone())).await;
+        let res =
+            tokio::time::timeout(Duration::from_secs(15), connector.connect(target.clone())).await;
         let res = res.expect("connector-internal 10s bound must fire first");
         assert!(
             res.is_err(),
@@ -166,7 +166,7 @@ async fn kcp_session_fd_lifecycle() -> anyhow::Result<()> {
     let key_path = dir.join("server.key");
     let ca_path = dir.join("ca.pem");
     std::fs::write(&cert_path, cert.cert.pem())?;
-    std::fs::write(&key_path, cert.key_pair.serialize_pem())?;
+    std::fs::write(&key_path, cert.signing_key.serialize_pem())?;
     std::fs::write(&ca_path, cert.cert.pem())?;
 
     // --- KCP server + connector (TLS, like production)
@@ -193,12 +193,8 @@ async fn kcp_session_fd_lifecycle() -> anyhow::Result<()> {
 
     // --- one full relay: request, echo exchange, drop the stream
     let addr = lib::socks5::proto::Addr::SocketAddr(origin);
-    let mut io = tokio::time::timeout(Duration::from_secs(10), {
-        let mut c = connector.clone();
-        let a = addr.clone();
-        async move { c.connect(a).await }
-    })
-    .await??;
+    let mut io =
+        tokio::time::timeout(Duration::from_secs(10), connector.connect(addr.clone())).await??;
 
     let payload: Vec<u8> = (0..2000u32).map(|i| (i % 247) as u8).collect();
     io.write_all(&payload).await?;

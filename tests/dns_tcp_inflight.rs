@@ -8,7 +8,6 @@
 use std::time::Duration;
 
 use bytes::BufMut;
-use futures::future::BoxFuture;
 use lib::connector::Connector;
 use lib::dns;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -21,32 +20,27 @@ struct EchoConnector;
 impl Connector for EchoConnector {
     type Connection = tokio::io::DuplexStream;
 
-    fn connect(
-        &mut self,
-        _a: lib::socks5::proto::Addr,
-    ) -> BoxFuture<'static, std::io::Result<Self::Connection>> {
-        Box::pin(async {
-            let (mine, mut theirs) = tokio::io::duplex(4096);
-            tokio::spawn(async move {
-                loop {
-                    let mut hdr = [0u8; 2];
-                    if theirs.read_exact(&mut hdr).await.is_err() {
-                        return;
-                    }
-                    let mut q = vec![0u8; u16::from_be_bytes(hdr) as usize];
-                    if theirs.read_exact(&mut q).await.is_err() {
-                        return;
-                    }
-                    let mut ans = Vec::with_capacity(2 + q.len());
-                    ans.put_u16(q.len() as u16);
-                    ans.extend_from_slice(&q);
-                    if theirs.write_all(&ans).await.is_err() {
-                        return;
-                    }
+    async fn connect(&self, _a: lib::socks5::proto::Addr) -> std::io::Result<Self::Connection> {
+        let (mine, mut theirs) = tokio::io::duplex(4096);
+        tokio::spawn(async move {
+            loop {
+                let mut hdr = [0u8; 2];
+                if theirs.read_exact(&mut hdr).await.is_err() {
+                    return;
                 }
-            });
-            Ok(mine)
-        })
+                let mut q = vec![0u8; u16::from_be_bytes(hdr) as usize];
+                if theirs.read_exact(&mut q).await.is_err() {
+                    return;
+                }
+                let mut ans = Vec::with_capacity(2 + q.len());
+                ans.put_u16(q.len() as u16);
+                ans.extend_from_slice(&q);
+                if theirs.write_all(&ans).await.is_err() {
+                    return;
+                }
+            }
+        });
+        Ok(mine)
     }
 }
 
@@ -105,22 +99,17 @@ async fn idle_keepalive_sessions_do_not_starve_new_dns_queries() {
     // sessions burn their timeouts serially (~11s) and the first
     // sessions would hit their 5s frame timeout (releasing permits)
     // before the keep-alive phase even starts.
-    let mut handles = Vec::with_capacity(SESSIONS);
+    let mut set = tokio::task::JoinSet::new();
     for _ in 0..SESSIONS {
-        handles.push(tokio::spawn(async move {
+        set.spawn(async move {
             let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
-            // each session served exactly one query, then stays open
-            // (RFC 7766 keep-alive). Under the old per-connection
-            // permit, sessions beyond the semaphore got no answer —
-            // fine, we only need them CONNECTED.
             let ok = ask(&mut s, Duration::from_millis(400)).await;
             (s, ok)
-        }));
+        });
     }
-    let results = futures::future::join_all(handles).await;
     let mut sessions = Vec::with_capacity(SESSIONS);
     let mut answered = 0usize;
-    for r in results {
+    while let Some(r) = set.join_next().await {
         let (s, ok) = r.expect("session task panicked");
         if ok {
             answered += 1;

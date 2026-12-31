@@ -10,7 +10,7 @@ name = "magicalane_android"
 crate-type = ["cdylib"]
 
 [dependencies]
-magicalane = { package = "magicalane", path = "../..", features = ["tun-mode"] }
+magicalane = { package = "magicalane", path = "../..", default-features = false, features = ["tun-mode"] }
 anyhow = "1.0"
 jni = "0.21"
 android_logger = "0.14"
@@ -19,8 +19,8 @@ log = "0.4"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["full"] }
-toml = "0.5.8"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "io-util", "macros"] }
+toml = "1"
 
 [profile.release]
 opt-level = "z"

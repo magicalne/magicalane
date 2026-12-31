@@ -1,4 +1,7 @@
-use crate::error::{Error, Result};
+use crate::{
+    error::{Error, Result},
+    io_util::ct_eq,
+};
 
 /// `buf` is read from IO and compare buf with password.
 pub fn compare_passwd(buf: &[u8], passwd: &[u8]) -> Result<()> {
@@ -10,7 +13,7 @@ pub fn compare_passwd(buf: &[u8], passwd: &[u8]) -> Result<()> {
     if buf.len() <= n {
         return Err(Error::WrongPassword);
     }
-    if &buf[1..n + 1] == passwd {
+    if ct_eq(&buf[1..n + 1], passwd) {
         Ok(())
     } else {
         Err(Error::WrongPassword)

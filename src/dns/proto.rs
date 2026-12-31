@@ -46,8 +46,8 @@ pub fn parse_query(buf: &[u8]) -> Option<DnsQuery<'_>> {
     }
     let rd = flags & 0x0100 != 0;
 
-    // Decode QNAME starting at offset 12.
-    let mut labels: Vec<&[u8]> = Vec::new();
+    // Decode QNAME starting at offset 12 directly into a single lowercased String.
+    let mut domain = String::with_capacity(64);
     let mut pos = 12usize;
     let mut total = 0usize; // encoded length budget
     loop {
@@ -65,26 +65,29 @@ pub fn parse_query(buf: &[u8]) -> Option<DnsQuery<'_>> {
         pos += 1;
         let end = pos.checked_add(len)?;
         let label = buf.get(pos..end)?;
-        labels.push(label);
         total += 1 + len;
-        pos = end;
         if total > 254 {
             return None; // name exceeds 255 octets
         }
+        if !domain.is_empty() {
+            domain.push('.');
+        }
+        if label.is_ascii() {
+            for &b in label {
+                domain.push(b.to_ascii_lowercase() as char);
+            }
+        } else {
+            for c in String::from_utf8_lossy(label).chars() {
+                domain.push(c.to_ascii_lowercase());
+            }
+        }
+        pos = end;
     }
     if buf.len() < pos + 4 {
         return None;
     }
     let qtype = u16::from_be_bytes([buf[pos], buf[pos + 1]]);
     let question = buf.get(12..pos + 4)?;
-
-    let mut domain = String::new();
-    for (i, label) in labels.iter().enumerate() {
-        if i > 0 {
-            domain.push('.');
-        }
-        domain.push_str(&String::from_utf8_lossy(label).to_ascii_lowercase());
-    }
     if domain.is_empty() {
         return None; // root query: not ours to fake
     }

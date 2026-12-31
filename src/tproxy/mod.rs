@@ -20,8 +20,9 @@ use tokio::{net::TcpListener, spawn};
 
 use crate::{
     connector::{Connector, DirectConnector},
+    delegate_async_io,
     dns::FakeIpMap,
-    proxy::Proxy,
+    proxy::{Proxy, RelayRole},
     routing::{Action, Decision, RoutingEngine, Target},
     socks5::proto::Addr,
 };
@@ -143,13 +144,10 @@ pub async fn serve(
     router: TproxyRouter,
     bandwidth: usize,
 ) {
+    let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
     loop {
         match listener.accept().await {
             Ok((stream, _peer)) => {
-                // getsockname on a TPROXY accepted socket = original dst;
-                // for REDIRECT'd connections it returns the listener addr,
-                // so fall back to SO_ORIGINAL_DST in that case.
-                let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
                 let dst = match stream.local_addr() {
                     Ok(a) if a.port() != port => a, // TPROXY: getsockname is orig dst
                     Ok(_) => match original_dst(&stream) {
@@ -201,55 +199,13 @@ pub enum Remote<IO> {
     Direct(tokio::net::TcpStream),
 }
 
-impl<IO> tokio::io::AsyncRead for Remote<IO>
-where
-    IO: tokio::io::AsyncRead + Unpin,
-{
-    fn poll_read(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        match self.get_mut() {
-            Remote::Tunnel(inner) => std::pin::Pin::new(inner).poll_read(cx, buf),
-            Remote::Direct(inner) => std::pin::Pin::new(inner).poll_read(cx, buf),
-        }
+delegate_async_io!(
+    pub enum Remote<IO>
+    where {
+        IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     }
-}
-
-impl<IO> tokio::io::AsyncWrite for Remote<IO>
-where
-    IO: tokio::io::AsyncWrite + Unpin,
-{
-    fn poll_write(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &[u8],
-    ) -> std::task::Poll<std::result::Result<usize, std::io::Error>> {
-        match self.get_mut() {
-            Remote::Tunnel(inner) => std::pin::Pin::new(inner).poll_write(cx, buf),
-            Remote::Direct(inner) => std::pin::Pin::new(inner).poll_write(cx, buf),
-        }
-    }
-    fn poll_flush(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::result::Result<(), std::io::Error>> {
-        match self.get_mut() {
-            Remote::Tunnel(inner) => std::pin::Pin::new(inner).poll_flush(cx),
-            Remote::Direct(inner) => std::pin::Pin::new(inner).poll_flush(cx),
-        }
-    }
-    fn poll_shutdown(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::result::Result<(), std::io::Error>> {
-        match self.get_mut() {
-            Remote::Tunnel(inner) => std::pin::Pin::new(inner).poll_shutdown(cx),
-            Remote::Direct(inner) => std::pin::Pin::new(inner).poll_shutdown(cx),
-        }
-    }
-}
+    { Tunnel, Direct }
+);
 
 pub(crate) fn configure_accepted_socket(
     stream: &tokio::net::TcpStream,
@@ -282,19 +238,18 @@ async fn relay(
                 .map_err(|e| io::Error::other(e.to_string()))?;
             Proxy::new(client, Remote::Tunnel(tunnel), bandwidth)
                 .with_half_close_timeout(half_close)
-                .with_label("tproxy")
+                .with_role(RelayRole::Tproxy)
         }
         Action::Direct => {
             log::info!("tproxy relay {dst}: direct via {addr:?}");
-            let mut direct = router.direct.clone();
-            let out = direct
+            let out = router
+                .direct
                 .connect(addr)
                 .await
                 .map_err(|e| io::Error::other(e.to_string()))?;
-            let _ = crate::connector::apply_tcp_keepalive(&out, &relay_tuning);
             Proxy::new(client, Remote::Direct(out), bandwidth)
                 .with_half_close_timeout(half_close)
-                .with_label("tproxy")
+                .with_role(RelayRole::Tproxy)
         }
     };
     let _ = std::pin::pin!(proxy).await;
@@ -362,10 +317,10 @@ pub async fn serve6(
     router: TproxyRouter,
     bandwidth: usize,
 ) {
+    let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
     loop {
         match listener.accept().await {
             Ok((stream, _peer)) => {
-                let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
                 let dst = match original_dst6(&stream, port) {
                     Ok(a) => a,
                     Err(err) => {
@@ -477,7 +432,7 @@ mod tests {
         assert_eq!(read_tcp_keepalive(&accepted).unwrap(), (true, 20, 5, 4));
 
         // Remote::Direct socket produced by DirectConnector carries the same options.
-        let mut direct = DirectConnector::new(None).with_relay_tuning(tuning);
+        let direct = DirectConnector::new(None).with_relay_tuning(tuning);
         let accept_bg = tokio::spawn(async move { listener.accept().await.unwrap() });
         let out = direct.connect(Addr::SocketAddr(addr)).await.unwrap();
         let _srv = accept_bg.await.unwrap();

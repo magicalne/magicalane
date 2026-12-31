@@ -1,37 +1,37 @@
 //! Server side of the TCP+TLS transport: accept TLS (or plain) TCP
-//! connections, authenticate, then reuse the generic relay machine.
+//! connections, authenticate, then reuse the generic relay handler.
 
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use log::{debug, info, trace};
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    io::{AsyncRead, AsyncWrite},
     net::TcpListener,
 };
 
 use crate::{
-    config::RelayTuning, connector::Connector, error::Result, load_private_cert, load_private_key,
-    quic::server::stream::Stream,
+    config::RelayTuning,
+    connector::Connector,
+    error::{Error, Result},
+    io_util::verify_auth_frame,
+    load_private_cert, load_private_key,
+    quic::server::stream::handle_stream,
 };
 
 use super::ALPN_TCP;
 
-/// Bound for the whole pre-relay handshake (TLS + password + target):
-/// protects against slowloris-style stalled clients.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub struct Server<C> {
     connector: C,
     acceptor: Option<Arc<tokio_rustls::TlsAcceptor>>,
-    passwd: Vec<u8>,
+    passwd: Arc<[u8]>,
     bandwidth: usize,
     port: u16,
     relay: RelayTuning,
 }
 
 impl<C> Server<C> {
-    /// `tls = false` disables the TLS layer (plaintext TCP, e.g. for
-    /// debugging); password authentication still applies.
     pub fn new(
         connector: C,
         key_cert: (PathBuf, PathBuf),
@@ -42,10 +42,10 @@ impl<C> Server<C> {
     ) -> Result<Self> {
         let acceptor = if tls {
             let (key, cert) = key_cert;
-            info!("tcp-transport tls key: {:?}, cert: {:?}", &key, &cert);
+            info!("tcp-transport tls key: {:?}, cert: {:?}", key, cert);
             let key = load_private_key(key.as_path())?;
             let chain = load_private_cert(cert.as_path())?;
-            let mut cfg = rustls::ServerConfig::builder()
+            let mut cfg = crate::tls_server_config_builder()
                 .with_no_client_auth()
                 .with_single_cert(chain, key)?;
             cfg.alpn_protocols = ALPN_TCP.iter().map(|p| p.to_vec()).collect();
@@ -57,7 +57,7 @@ impl<C> Server<C> {
         Ok(Self {
             connector,
             acceptor,
-            passwd: passwd.into_bytes(),
+            passwd: Arc::from(passwd.into_bytes()),
             bandwidth,
             port,
             relay: RelayTuning::default(),
@@ -71,8 +71,7 @@ impl<C> Server<C> {
 
     pub async fn run(self) -> Result<()>
     where
-        C: Connector + Clone + Send + 'static,
-        C::Connection: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        C: Connector + 'static,
     {
         let port = self.port;
         let listener = TcpListener::bind(format!("[::]:{port}")).await?;
@@ -107,19 +106,13 @@ async fn handle_conn<C>(
     tcp: tokio::net::TcpStream,
     acceptor: Option<Arc<tokio_rustls::TlsAcceptor>>,
     connector: C,
-    passwd: Vec<u8>,
+    passwd: Arc<[u8]>,
     bandwidth: usize,
     half_close: Option<Duration>,
 ) -> std::io::Result<()>
 where
-    C: Connector + Clone + Send + 'static,
-    C::Connection: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    C: Connector + 'static,
 {
-    // Only the HANDSHAKE (TLS accept + password exchange) is bounded.
-    // The relay itself must run unbounded: wrapping it in the timeout
-    // hard-killed every connection at 10s — invisible on fast links,
-    // fatal on WAN-shaped ones (rtt/upload phases regularly exceed it)
-    // (#18).
     match acceptor {
         Some(acceptor) => {
             let tls = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(tcp))
@@ -136,35 +129,24 @@ where
 async fn auth_and_relay<IO, C>(
     mut io: IO,
     connector: C,
-    passwd: Vec<u8>,
+    passwd: Arc<[u8]>,
     bandwidth: usize,
     half_close: Option<Duration>,
 ) -> std::io::Result<()>
 where
     IO: AsyncRead + AsyncWrite + Unpin,
-    C: Connector + Clone + Send + 'static,
-    C::Connection: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    C: Connector + 'static,
 {
-    // [len u8][password] -> status byte
-    let plen = io.read_u8().await? as usize;
-    if plen > 255 || plen == 0 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "bad auth length",
-        ));
+    match verify_auth_frame(&mut io, &passwd).await {
+        Ok(()) => {}
+        Err(Error::WrongPassword) => {
+            debug!("tcp-transport wrong password");
+            return Ok(());
+        }
+        Err(Error::IoError(e)) => return Err(e),
+        Err(e) => return Err(std::io::Error::other(e.to_string())),
     }
-    let mut got = vec![0u8; plen];
-    io.read_exact(&mut got).await?;
-    let ok = got == passwd;
-    io.write_all(&[if ok { 0 } else { 1 }]).await?;
-    io.flush().await?;
-    if !ok {
-        debug!("tcp-transport wrong password");
-        return Ok(());
-    }
-    // Reuse the generic relay machine: reads Addr, connects, replies flag.
-    let stream = Stream::new(io, connector, bandwidth).with_half_close_timeout(half_close);
-    stream
+    handle_stream(io, &connector, bandwidth, half_close)
         .await
         .map_err(|e| std::io::Error::other(e.to_string()))
 }

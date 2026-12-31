@@ -1,11 +1,9 @@
-use std::{
-    fs,
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+#[cfg(feature = "cli")]
+use std::path::PathBuf;
+use std::{fs, path::Path, sync::Arc};
 
 use error::Result;
-use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 
 pub mod bundle;
 pub mod config;
@@ -15,12 +13,14 @@ pub mod dns;
 pub mod error;
 pub mod httpfetch;
 pub mod httpin;
+pub mod io_util;
 pub mod kcp;
 pub mod mem;
 pub mod proxy;
 pub mod quic;
 pub mod routing;
 pub mod socks5;
+#[cfg(feature = "cli")]
 pub mod status;
 pub mod tcp;
 pub mod tproxy;
@@ -31,6 +31,65 @@ pub mod udp;
 
 /// ALPN protocol identifier used by the QUIC transport.
 pub const ALPN_QUIC: &[&[u8]] = &[b"magicalane-1"];
+
+/// Cached `ring`-backed rustls crypto provider with X25519 preferred.
+pub fn tls_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    static PROVIDER: std::sync::OnceLock<Arc<rustls::crypto::CryptoProvider>> =
+        std::sync::OnceLock::new();
+    // Intentionally stay on `ring` without pulling in `aws-lc-rs`, and keep
+    // X25519 first (rustls 0.23.49 moved SECP384R1 ahead of X25519, adding
+    // ~2.7 ms per TLS handshake).
+    #[allow(deprecated)]
+    let provider = PROVIDER.get_or_init(|| {
+        let mut p = rustls::crypto::ring::default_provider();
+        p.kx_groups = vec![
+            rustls::crypto::ring::kx_group::X25519,
+            rustls::crypto::ring::kx_group::SECP256R1,
+            rustls::crypto::ring::kx_group::SECP384R1,
+        ];
+        Arc::new(p)
+    });
+    Arc::clone(provider)
+}
+
+/// Install the shared `ring`-backed provider as the process default (idempotent).
+pub fn install_default_crypto_provider() {
+    let _ = (*tls_crypto_provider()).clone().install_default();
+}
+
+/// Build a rustls client config builder backed by [`tls_crypto_provider`].
+pub fn tls_client_config_builder()
+-> rustls::ConfigBuilder<rustls::ClientConfig, rustls::WantsVerifier> {
+    rustls::ClientConfig::builder_with_provider(tls_crypto_provider())
+        .with_safe_default_protocol_versions()
+        .expect("ring crypto provider supports safe default TLS versions")
+}
+
+fn tls_server_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    static PROVIDER: std::sync::OnceLock<Arc<rustls::crypto::CryptoProvider>> =
+        std::sync::OnceLock::new();
+    // rustls 0.23.49 ranks secp384r1 ahead of X25519 in server/hs.rs, forcing
+    // a HelloRetryRequest + P-384 ECDHE (+~2.7 ms) whenever secp384r1 is
+    // enabled. Offering [X25519, SECP256R1] keeps 1-RTT X25519 handshakes.
+    #[allow(deprecated)]
+    let provider = PROVIDER.get_or_init(|| {
+        let mut p = rustls::crypto::ring::default_provider();
+        p.kx_groups = vec![
+            rustls::crypto::ring::kx_group::X25519,
+            rustls::crypto::ring::kx_group::SECP256R1,
+        ];
+        Arc::new(p)
+    });
+    Arc::clone(provider)
+}
+
+/// Build a rustls server config builder backed by [`tls_server_crypto_provider`].
+pub fn tls_server_config_builder()
+-> rustls::ConfigBuilder<rustls::ServerConfig, rustls::WantsVerifier> {
+    rustls::ServerConfig::builder_with_provider(tls_server_crypto_provider())
+        .with_safe_default_protocol_versions()
+        .expect("ring crypto provider supports safe default TLS versions")
+}
 
 /// Build a quinn `TransportConfig` from optional tuning.
 ///
@@ -94,6 +153,7 @@ pub fn transport_config(tuning: Option<&config::QuicTuning>) -> Arc<quinn::Trans
     Arc::new(tc)
 }
 
+#[cfg(feature = "cli")]
 pub fn generate_key_and_cert_der(
     qualifier: &str,
     org: &str,
@@ -105,7 +165,7 @@ pub fn generate_key_and_cert_der(
     let key_path = path.join("key.der");
     if !cert_path.exists() || !key_path.exists() {
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
-        let key = cert.key_pair.serialize_der();
+        let key = cert.signing_key.serialize_der();
         let cert = cert.cert.der();
         fs::create_dir_all(path)?;
         fs::write(&cert_path, cert)?;
@@ -114,6 +174,7 @@ pub fn generate_key_and_cert_der(
     Ok((key_path, cert_path))
 }
 
+#[cfg(feature = "cli")]
 pub fn generate_key_and_cert_pem(
     qualifier: &str,
     org: &str,
@@ -125,7 +186,7 @@ pub fn generate_key_and_cert_pem(
     let key_path = path.join("key.pem");
     if !cert_path.exists() || !key_path.exists() {
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
-        let key = cert.key_pair.serialize_pem();
+        let key = cert.signing_key.serialize_pem();
         let cert = cert.cert.pem();
         fs::create_dir_all(path)?;
         fs::write(&cert_path, cert)?;
@@ -139,9 +200,12 @@ pub fn load_private_key(key_path: &Path) -> Result<PrivateKeyDer<'static>> {
     let key = if key_path.extension().is_some_and(|x| x == "der") {
         PrivateKeyDer::Pkcs8(rustls_pki_types::PrivatePkcs8KeyDer::from(key))
     } else {
-        rustls_pemfile::private_key(&mut &key[..])?.ok_or(error::Error::InvalidPrivateKey(
-            key_path.display().to_string(),
-        ))?
+        PrivateKeyDer::from_pem_slice(&key).map_err(|err| match err {
+            rustls_pki_types::pem::Error::NoItemsFound => {
+                error::Error::InvalidPrivateKey(key_path.display().to_string())
+            }
+            other => error::Error::PemError(other),
+        })?
     };
     Ok(key)
 }
@@ -154,20 +218,21 @@ pub fn load_private_cert(cert_path: &Path) -> Result<Vec<CertificateDer<'static>
     {
         // Note: `.crt` files may be PEM-encoded in practice; detect header.
         if cert_chain.starts_with(b"-----BEGIN") {
-            rustls_pemfile::certs(&mut &cert_chain[..]).collect::<std::io::Result<Vec<_>>>()?
+            CertificateDer::pem_slice_iter(&cert_chain)
+                .collect::<std::result::Result<Vec<_>, _>>()?
         } else {
             vec![CertificateDer::from(cert_chain)]
         }
     } else {
-        rustls_pemfile::certs(&mut &cert_chain[..]).collect::<std::io::Result<Vec<_>>>()?
+        CertificateDer::pem_slice_iter(&cert_chain).collect::<std::result::Result<Vec<_>, _>>()?
     };
     Ok(chain)
 }
 
 /// Parse one or more PEM-encoded X.509 certificates from an in-memory string.
 pub fn load_certs_from_pem(pem: &str) -> Result<Vec<CertificateDer<'static>>> {
-    let mut cursor = pem.as_bytes();
-    let certs = rustls_pemfile::certs(&mut cursor).collect::<std::io::Result<Vec<_>>>()?;
+    let certs = CertificateDer::pem_slice_iter(pem.as_bytes())
+        .collect::<std::result::Result<Vec<_>, _>>()?;
     Ok(certs)
 }
 
@@ -181,19 +246,19 @@ pub fn build_root_store(
 ) -> Result<rustls::RootCertStore> {
     let mut roots = rustls::RootCertStore::empty();
     let mut custom_requested = false;
-    if let Some(pem) = ca_pem {
-        if !pem.trim().is_empty() {
-            custom_requested = true;
-            let certs = load_certs_from_pem(pem)?;
-            if certs.is_empty() {
-                return Err(crate::error::Error::IoError(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "ca_pem contained no valid PEM certificates",
-                )));
-            }
-            for cert in certs {
-                roots.add(cert)?;
-            }
+    if let Some(pem) = ca_pem
+        && !pem.trim().is_empty()
+    {
+        custom_requested = true;
+        let certs = load_certs_from_pem(pem)?;
+        if certs.is_empty() {
+            return Err(crate::error::Error::IoError(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "ca_pem contained no valid PEM certificates",
+            )));
+        }
+        for cert in certs {
+            roots.add(cert)?;
         }
     }
     if let Some(path) = ca_path {

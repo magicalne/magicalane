@@ -5,16 +5,11 @@ use lib::{
     generate_key_and_cert_der,
     quic::{self, server::Server},
 };
-use tracing::Level;
 
 #[tokio::test]
 #[ignore = "integration test"]
 pub async fn server_test() -> Result<()> {
-    let subscriber = tracing_subscriber::fmt()
-        .with_max_level(Level::INFO)
-        .with_writer(std::io::stderr)
-        .finish();
-    tracing::subscriber::set_global_default(subscriber).expect("no global subscriber has been set");
+    let _ = env_logger::try_init();
     let connector = LocalConnector::default();
     let key_cert = generate_key_and_cert_der("tls", "org", "examples")?;
     let mut server = Server::new(connector, key_cert, 3333, String::from("pwd"), 8024, None)?;
@@ -25,11 +20,7 @@ pub async fn server_test() -> Result<()> {
 #[tokio::test]
 #[ignore = "integration test"]
 pub async fn client_test() -> Result<()> {
-    let subscriber = tracing_subscriber::fmt()
-        .with_max_level(Level::INFO)
-        .with_writer(std::io::stderr)
-        .finish();
-    tracing::subscriber::set_global_default(subscriber).expect("no global subscriber has been set");
+    let _ = env_logger::try_init();
     let (_, cert) = generate_key_and_cert_der("tls", "org", "examples")?;
     let quic_client = quic::client::ClientActorHndler::new(
         "localhost".to_string(),

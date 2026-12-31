@@ -419,11 +419,11 @@ fn internet_checksum(parts: &[&[u8]]) -> u16 {
             }
         }
         let slice = &part[idx..];
-        let mut chunks = slice.chunks_exact(2);
-        for c in &mut chunks {
-            sum += u16::from_be_bytes([c[0], c[1]]) as u32;
+        let (chunks, remainder) = slice.as_chunks::<2>();
+        for &c in chunks {
+            sum += u16::from_be_bytes(c) as u32;
         }
-        if let Some(&rem) = chunks.remainder().first() {
+        if let Some(&rem) = remainder.first() {
             pending = Some(rem);
         }
     }

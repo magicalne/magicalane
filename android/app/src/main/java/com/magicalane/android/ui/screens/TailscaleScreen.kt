@@ -114,7 +114,7 @@ fun TailscaleScreen(
     val (pillText, pillColor) = when {
         status.running -> "Running" to BrandEmerald
         status.authUrl.isNotBlank() -> "Needs Login" to BrandAmber
-        starting || status.backendState == "Starting" -> "Starting" to BrandCyan
+        starting || status.backendState == "Starting" || (status.backendState == "NoState" && status.socksPort != 0) -> "Connecting" to BrandCyan
         status.backendState == "Error" -> "Error" to BrandRose
         else -> status.backendState.ifBlank { "Stopped" } to MaterialTheme.colorScheme.outline
     }
@@ -188,6 +188,24 @@ fun TailscaleScreen(
                                     color = MaterialTheme.colorScheme.onErrorContainer,
                                     modifier = Modifier.padding(10.dp),
                                 )
+                            }
+                        }
+
+                        if (status.health.isNotEmpty()) {
+                            Surface(
+                                shape = MaterialTheme.shapes.small,
+                                color = MaterialTheme.colorScheme.tertiaryContainer,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    status.health.forEach { warning ->
+                                        Text(
+                                            warning,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onTertiaryContainer,
+                                        )
+                                    }
+                                }
                             }
                         }
 

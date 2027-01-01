@@ -60,6 +60,7 @@ object VpnStateManager {
         lastTx = 0L
         lastRx = 0L
         lastSampleMs = System.currentTimeMillis()
+        lastTsPushKey = ""
         _state.update {
             it.copy(
                 phase = TunnelPhase.CONNECTING,
@@ -107,6 +108,7 @@ object VpnStateManager {
     fun setDisconnected() {
         lastTx = 0L
         lastRx = 0L
+        lastTsPushKey = ""
         _state.update {
             it.copy(
                 phase = TunnelPhase.DISCONNECTED,
@@ -122,8 +124,11 @@ object VpnStateManager {
         NativeCore.setRoutingOverride(mode)
     }
 
-    fun refreshTailscaleStatus(routeViaProxyFallback: Boolean) {
+    fun refreshTailscaleStatus(routeViaProxyFallback: Boolean, context: Context? = null) {
         scope.launch {
+            if (context != null) {
+                TailscaleBridge.updateInterfaces(NetworkUtils.interfacesJson(context))
+            }
             val status = TailscaleBridge.getStatus()
             _state.update { it.copy(tailscale = status, tailscaleStarting = status.backendState == "Starting") }
             pushTailscaleToCore(status, routeViaProxyFallback)
@@ -140,7 +145,7 @@ object VpnStateManager {
     ) {
         scope.launch {
             _state.update { it.copy(tailscaleStarting = true) }
-            TailscaleBridge.updateInterfaces(NetworkUtils.interfacesJson())
+            TailscaleBridge.updateInterfaces(NetworkUtils.interfacesJson(context))
             val stateDir = java.io.File(context.filesDir, "tailscale").apply { mkdirs() }.absolutePath
             val cacheDir = java.io.File(context.cacheDir, "tailscale").apply { mkdirs() }.absolutePath
             val resp = TailscaleBridge.start(stateDir, cacheDir, hostname, authKey, controlUrl, acceptSubnets)

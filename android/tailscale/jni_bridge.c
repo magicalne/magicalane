@@ -1,3 +1,5 @@
+#ifdef __ANDROID__
+
 #include <jni.h>
 #include <stdlib.h>
 
@@ -14,6 +16,8 @@ extern int tsnet_stop(void);
 extern int tsnet_logout(void);
 extern char* tsnet_status_json(void);
 extern void tsnet_update_interfaces(char* rawJson);
+extern void tsnet_set_upstream_proxy(int port, char* user, char* pass);
+extern char* tsnet_get_logs_json(int limit);
 extern char* tsnet_ping_peer(char* ip);
 extern void tsnet_free_string(char* p);
 
@@ -132,6 +136,32 @@ Java_com_magicalane_android_tailscale_TailscaleBridge_nativeUpdateInterfaces(
     release_utf_safe(env, interfacesJson, rawJson);
 }
 
+JNIEXPORT void JNICALL
+Java_com_magicalane_android_tailscale_TailscaleBridge_nativeSetUpstreamProxy(
+    JNIEnv* env,
+    jclass clazz,
+    jint port,
+    jstring user,
+    jstring pass
+) {
+    const char* rawUser = NULL;
+    const char* rawPass = NULL;
+    const char* cUser = get_utf_safe(env, user, &rawUser);
+    const char* cPass = get_utf_safe(env, pass, &rawPass);
+    tsnet_set_upstream_proxy((int)port, (char*)cUser, (char*)cPass);
+    release_utf_safe(env, user, rawUser);
+    release_utf_safe(env, pass, rawPass);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_magicalane_android_tailscale_TailscaleBridge_nativeGetLogsJson(
+    JNIEnv* env,
+    jclass clazz,
+    jint limit
+) {
+    return to_jstring_and_free(env, tsnet_get_logs_json((int)limit));
+}
+
 JNIEXPORT jstring JNICALL
 Java_com_magicalane_android_tailscale_TailscaleBridge_nativePingPeer(
     JNIEnv* env,
@@ -144,3 +174,7 @@ Java_com_magicalane_android_tailscale_TailscaleBridge_nativePingPeer(
     release_utf_safe(env, ip, rawIp);
     return to_jstring_and_free(env, out);
 }
+
+#else
+typedef int mgl_jni_bridge_unused;
+#endif

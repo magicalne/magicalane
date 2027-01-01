@@ -30,6 +30,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -38,29 +39,73 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.magicalane.android.core.NativeCore
+import com.magicalane.android.tailscale.TailscaleBridge
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+private val LOG_TIME_RE = Regex("""^\[(\d{2}:\d{2}:\d{2})]""")
+
+internal fun mergeLogLines(
+    rustLogs: List<String>,
+    tsLogs: List<String>,
+    filter: String = "ALL",
+): List<String> {
+    data class Entry(val timeKey: String, val seq: Int, val line: String)
+    val merged = ArrayList<Entry>(rustLogs.size + tsLogs.size)
+    var seq = 0
+    for (line in rustLogs) {
+        val t = LOG_TIME_RE.find(line)?.groupValues?.get(1) ?: ""
+        merged.add(Entry(t, seq++, line))
+    }
+    for (line in tsLogs) {
+        val t = LOG_TIME_RE.find(line)?.groupValues?.get(1) ?: ""
+        merged.add(Entry(t, seq++, line))
+    }
+    merged.sortWith(
+        compareBy<Entry> { if (it.timeKey.isEmpty()) 1 else 0 }
+            .thenBy { it.timeKey }
+            .thenBy { it.seq },
+    )
+    val lines = merged.map { it.line }
+    return when (filter) {
+        "TSNET" -> lines.filter { it.contains(" tsnet:") }
+        "INFO" -> lines.filter { it.contains("[INFO]") }
+        "WARN" -> lines.filter { it.contains("[WARN]") || it.contains("[ERROR]") }
+        "ERROR" -> lines.filter { it.contains("[ERROR]") }
+        else -> lines
+    }
+}
+
+private suspend fun fetchMergedLogs(): Pair<List<String>, List<String>> =
+    withContext(Dispatchers.IO) {
+        NativeCore.getLogs(400) to TailscaleBridge.getLogs(300)
+    }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun LogsScreen(onBack: () -> Unit, onMessage: (String) -> Unit) {
     val context = LocalContext.current
-    var logs by remember { mutableStateOf<List<String>>(emptyList()) }
+    val scope = rememberCoroutineScope()
+    var rawRustLogs by remember { mutableStateOf<List<String>>(emptyList()) }
+    var rawTsLogs by remember { mutableStateOf<List<String>>(emptyList()) }
     var filter by remember { mutableStateOf("ALL") }
 
     LaunchedEffect(Unit) {
         while (true) {
-            logs = NativeCore.getLogs(400)
+            val (rust, ts) = fetchMergedLogs()
+            rawRustLogs = rust
+            rawTsLogs = ts
             delay(1500)
         }
     }
 
-    val shown = remember(logs, filter) {
-        when (filter) {
-            "INFO" -> logs.filter { it.contains("[INFO]") }
-            "WARN" -> logs.filter { it.contains("[WARN]") || it.contains("[ERROR]") }
-            "ERROR" -> logs.filter { it.contains("[ERROR]") }
-            else -> logs
-        }.asReversed()
+    val allLogs = remember(rawRustLogs, rawTsLogs) {
+        mergeLogLines(rawRustLogs, rawTsLogs, "ALL")
+    }
+    val shown = remember(rawRustLogs, rawTsLogs, filter) {
+        mergeLogLines(rawRustLogs, rawTsLogs, filter).asReversed()
     }
 
     Scaffold(
@@ -75,13 +120,19 @@ fun LogsScreen(onBack: () -> Unit, onMessage: (String) -> Unit) {
                     }
                 },
                 actions = {
-                    IconButton(onClick = { logs = NativeCore.getLogs(400) }) {
+                    IconButton(onClick = {
+                        scope.launch {
+                            val (rust, ts) = fetchMergedLogs()
+                            rawRustLogs = rust
+                            rawTsLogs = ts
+                        }
+                    }) {
                         Icon(Icons.Rounded.Refresh, contentDescription = "Refresh")
                     }
                     IconButton(onClick = {
                         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                        cm.setPrimaryClip(ClipData.newPlainText("Magicalane Logs", logs.joinToString("\n")))
-                        onMessage("Copied ${logs.size} log lines")
+                        cm.setPrimaryClip(ClipData.newPlainText("Magicalane Logs", allLogs.joinToString("\n")))
+                        onMessage("Copied ${allLogs.size} log lines")
                     }) {
                         Icon(Icons.Rounded.ContentCopy, contentDescription = "Copy Logs")
                     }
@@ -94,7 +145,7 @@ fun LogsScreen(onBack: () -> Unit, onMessage: (String) -> Unit) {
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                listOf("ALL", "INFO", "WARN", "ERROR").forEach { lvl ->
+                listOf("ALL", "TSNET", "INFO", "WARN", "ERROR").forEach { lvl ->
                     FilterChip(
                         selected = filter == lvl,
                         onClick = { filter = lvl },

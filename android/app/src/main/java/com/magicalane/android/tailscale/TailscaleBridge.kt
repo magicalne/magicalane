@@ -38,6 +38,8 @@ object TailscaleBridge {
     external fun nativeLogout(): Boolean
     external fun nativeGetStatusJson(): String
     external fun nativeUpdateInterfaces(interfacesJson: String)
+    external fun nativeSetUpstreamProxy(port: Int, user: String, pass: String)
+    external fun nativeGetLogsJson(limit: Int): String
     external fun nativePingPeer(ip: String): String
 
     fun initEnv(stateDir: String, cacheDir: String) {
@@ -87,6 +89,18 @@ object TailscaleBridge {
     fun updateInterfaces(interfacesJson: String) {
         if (!isLoaded) return
         runCatching { nativeUpdateInterfaces(interfacesJson) }
+    }
+
+    fun setUpstreamProxy(port: Int, user: String = "", pass: String = "") {
+        if (!isLoaded) return
+        runCatching { nativeSetUpstreamProxy(port, user, pass) }
+    }
+
+    fun getLogs(limit: Int = 200): List<String> {
+        if (!isLoaded) return emptyList()
+        return runCatching {
+            NativeCore.json.decodeFromString<List<String>>(nativeGetLogsJson(limit))
+        }.getOrElse { emptyList() }
     }
 
     fun pingPeer(ip: String): TailscalePingResponse {

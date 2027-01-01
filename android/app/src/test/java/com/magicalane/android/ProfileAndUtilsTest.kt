@@ -1,18 +1,27 @@
 package com.magicalane.android
 
+import com.magicalane.android.core.StartResponse
+import com.magicalane.android.core.TailscaleStatus
 import com.magicalane.android.core.ValidateResponse
 import com.magicalane.android.core.ValidateTailscale
 import com.magicalane.android.data.AppSettings
 import com.magicalane.android.data.ProfileRepository
 import com.magicalane.android.data.SettingsRepository
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import com.magicalane.android.ui.screens.applyVisualEditsToToml
+import com.magicalane.android.ui.screens.mergeLogLines
+import com.magicalane.android.vpn.InterfaceSnapshot
 import com.magicalane.android.vpn.NetworkUtils
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayInputStream
 import java.io.IOException
+import java.net.SocketException
 
 class ProfileAndUtilsTest {
     @Test
@@ -138,5 +147,113 @@ class ProfileAndUtilsTest {
         assertEquals(true, merged.tailscaleMagicDns)
         assertEquals(false, merged.tailscaleAcceptSubnets)
         assertEquals(false, merged.tailscaleProxyFallback)
+    }
+
+    @Test
+    fun collectInterfacesSafelyIsolatesSocketException() {
+        val collected = NetworkUtils.collectInterfacesSafely(
+            sequenceOf(
+                { throw SocketException("Permission denied on rmnet_ipa0") },
+                { InterfaceSnapshot(name = "rmnet_data1", index = 12, mtu = 1460, isDefault = true, addrs = listOf("10.10.10.2/24")) },
+                { null },
+                { InterfaceSnapshot(name = "v4-rmnet_data1", index = 13, mtu = 1432, addrs = listOf("192.0.0.4/32")) },
+            ),
+        )
+        assertEquals(2, collected.size)
+        assertEquals("rmnet_data1", collected[0].name)
+        assertEquals("v4-rmnet_data1", collected[1].name)
+    }
+
+    @Test
+    fun serializeInterfacesJsonFiltersMergesAndGuaranteesLoopback() {
+        val raw = NetworkUtils.serializeInterfacesJson(
+            listOf(
+                InterfaceSnapshot(name = "rmnet_data1", index = 12, mtu = 1460, up = true, isDefault = true, addrs = listOf("10.10.10.2/24")),
+                InterfaceSnapshot(name = "rmnet_data1", index = 0, mtu = 1500, up = false, isDefault = false, addrs = listOf("2409:8900::1/64")),
+                InterfaceSnapshot(name = "v4-rmnet_data1", index = 13, mtu = 1432, up = true, addrs = listOf("192.0.0.4/32")),
+                InterfaceSnapshot(name = "tun0", index = 99, mtu = 1500, up = true, addrs = listOf("198.18.255.254/32")),
+                InterfaceSnapshot(name = "dummy0", index = 5, mtu = 1500, up = true, addrs = listOf("10.0.0.1/32")),
+                InterfaceSnapshot(name = "r_rmnet_data0", index = 7, mtu = 1500, up = true, addrs = listOf("10.0.0.2/32")),
+            ),
+        )
+        val arr = Json.parseToJsonElement(raw).jsonArray
+        val byName = arr.associateBy { it.jsonObject["name"]!!.jsonPrimitive.content }
+        assertTrue("rmnet_data1" in byName)
+        assertTrue("v4-rmnet_data1" in byName)
+        assertTrue("lo" in byName)
+        assertFalse("tun0" in byName)
+        assertFalse("dummy0" in byName)
+        assertFalse("r_rmnet_data0" in byName)
+
+        val rmnet = byName["rmnet_data1"]!!.jsonObject
+        assertEquals("true", rmnet["default"]?.jsonPrimitive?.content)
+        assertEquals("true", rmnet["up"]?.jsonPrimitive?.content)
+        assertEquals("1460", rmnet["mtu"]?.jsonPrimitive?.content)
+        assertEquals(
+            listOf("10.10.10.2/24", "2409:8900::1/64"),
+            rmnet["addrs"]!!.jsonArray.map { it.jsonPrimitive.content },
+        )
+    }
+
+    @Test
+    fun startResponseAndTailscaleStatusDecodeNewFields() {
+        val json = Json {
+            ignoreUnknownKeys = true
+            isLenient = true
+            encodeDefaults = true
+            coerceInputValues = true
+        }
+        val start = json.decodeFromString<StartResponse>(
+            """{"ok":true,"socksPort":1080,"socksUser":"mgl","socksPass":"pw123","serverIps":["1.2.3.4"]}""",
+        )
+        assertEquals(1080, start.socksPort)
+        assertEquals("mgl", start.socksUser)
+        assertEquals("pw123", start.socksPass)
+
+        val st = json.decodeFromString<TailscaleStatus>(
+            """{"backendState":"NoState","running":false,"health":["control unreachable","dns degraded"]}""",
+        )
+        assertEquals("NoState", st.backendState)
+        assertEquals(listOf("control unreachable", "dns degraded"), st.health)
+    }
+
+    @Test
+    fun mergeLogLinesOrdersChronologicallyAndFilters() {
+        val rustLogs = listOf(
+            "[10:00:01] [INFO] core: starting tunnel",
+            "[10:00:03] [ERROR] core: dial failed",
+        )
+        val tsLogs = listOf(
+            "[10:00:02] [WARN] tsnet: control retry",
+            "[10:00:04] [INFO] tsnet: state Running",
+        )
+        val all = mergeLogLines(rustLogs, tsLogs, "ALL")
+        assertEquals(
+            listOf(
+                "[10:00:01] [INFO] core: starting tunnel",
+                "[10:00:02] [WARN] tsnet: control retry",
+                "[10:00:03] [ERROR] core: dial failed",
+                "[10:00:04] [INFO] tsnet: state Running",
+            ),
+            all,
+        )
+        assertEquals(
+            listOf(
+                "[10:00:02] [WARN] tsnet: control retry",
+                "[10:00:04] [INFO] tsnet: state Running",
+            ),
+            mergeLogLines(rustLogs, tsLogs, "TSNET"),
+        )
+        assertEquals(
+            listOf(
+                "[10:00:02] [WARN] tsnet: control retry",
+                "[10:00:03] [ERROR] core: dial failed",
+            ),
+            mergeLogLines(rustLogs, tsLogs, "WARN"),
+        )
+        assertEquals(
+            listOf("[10:00:03] [ERROR] core: dial failed"),
+            mergeLogLines(rustLogs, tsLogs, "ERROR"),
+        )
     }
 }

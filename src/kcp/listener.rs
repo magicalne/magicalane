@@ -2,26 +2,22 @@ use std::{
     collections::HashMap,
     net::{IpAddr, SocketAddr},
     path::PathBuf,
-    pin::Pin,
     sync::{Arc, Mutex as StdMutex},
+    time::Duration,
 };
 
 use kcp::KCP_OVERHEAD;
 use log::{debug, info, trace};
 use socket2::{Domain, Protocol, Socket, Type};
-use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    net::UdpSocket,
-    spawn,
-    sync::mpsc,
-};
+use tokio::{net::UdpSocket, spawn, sync::mpsc};
 
 use crate::{
     config::{KcpTuning, RelayTuning},
     connector::Connector,
-    error::Result,
+    error::{Error, Result},
+    io_util::{MaybeTls, verify_auth_frame},
     load_private_cert, load_private_key,
-    quic::server::stream::Stream,
+    quic::server::stream::handle_stream,
 };
 
 use super::{
@@ -30,63 +26,12 @@ use super::{
 };
 
 type Route = Arc<StdMutex<HashMap<u32, mpsc::Sender<(SocketAddr, Vec<u8>)>>>>;
+type SessionIo = MaybeTls<KcpStream, tokio_rustls::server::TlsStream<KcpStream>>;
 
-/// Either a TLS-wrapped or a plain KCP session stream.
-enum SessionIo {
-    Tls(Box<tokio_rustls::server::TlsStream<KcpStream>>),
-    Plain(KcpStream),
-}
-
-impl AsyncRead for SessionIo {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        // All variants are Unpin.
-        match self.get_mut() {
-            SessionIo::Tls(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
-            SessionIo::Plain(s) => Pin::new(s).poll_read(cx, buf),
-        }
-    }
-}
-
-impl AsyncWrite for SessionIo {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &[u8],
-    ) -> std::task::Poll<std::result::Result<usize, std::io::Error>> {
-        match self.get_mut() {
-            SessionIo::Tls(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
-            SessionIo::Plain(s) => Pin::new(s).poll_write(cx, buf),
-        }
-    }
-    fn poll_flush(
-        self: Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::result::Result<(), std::io::Error>> {
-        match self.get_mut() {
-            SessionIo::Tls(s) => Pin::new(s.as_mut()).poll_flush(cx),
-            SessionIo::Plain(s) => Pin::new(s).poll_flush(cx),
-        }
-    }
-    fn poll_shutdown(
-        self: Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::result::Result<(), std::io::Error>> {
-        match self.get_mut() {
-            SessionIo::Tls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
-            SessionIo::Plain(s) => Pin::new(s).poll_shutdown(cx),
-        }
-    }
-}
-
-/// KCP transport server: one UDP socket, sessions dispatched by conv id.
 pub struct Server<C> {
     connector: C,
     tls: Option<tokio_rustls::TlsAcceptor>,
-    passwd: Vec<u8>,
+    passwd: Arc<[u8]>,
     bandwidth: usize,
     socket: Arc<UdpSocket>,
     routes: Route,
@@ -95,8 +40,6 @@ pub struct Server<C> {
 }
 
 impl<C> Server<C> {
-    /// `tls = false` disables the TLS layer (plaintext KCP, e.g. for
-    /// debugging or packet capture); password authentication still applies.
     pub fn new(
         connector: C,
         key_cert: (PathBuf, PathBuf),
@@ -108,10 +51,10 @@ impl<C> Server<C> {
     ) -> Result<Self> {
         let acceptor = if tls {
             let (key, cert) = key_cert;
-            info!("kcp tls key: {:?}, cert: {:?}", &key, &cert);
+            info!("kcp tls key: {:?}, cert: {:?}", key, cert);
             let key = load_private_key(key.as_path())?;
             let chain = load_private_cert(cert.as_path())?;
-            let mut cfg = rustls::ServerConfig::builder()
+            let mut cfg = crate::tls_server_config_builder()
                 .with_no_client_auth()
                 .with_single_cert(chain, key)?;
             cfg.alpn_protocols = ALPN_KCP.iter().map(|p| p.to_vec()).collect();
@@ -121,14 +64,14 @@ impl<C> Server<C> {
         };
         let addr = SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), port);
         let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
-        info!("KCP server bind: {:?}", &addr);
+        info!("KCP server bind: {:?}", addr);
         socket.bind(&addr.into())?;
         socket.set_nonblocking(true)?;
         let socket = Arc::new(UdpSocket::from_std(socket.into())?);
         Ok(Self {
             connector,
             tls: acceptor,
-            passwd: passwd.into_bytes(),
+            passwd: Arc::from(passwd.into_bytes()),
             bandwidth,
             socket,
             routes: Arc::new(StdMutex::new(HashMap::new())),
@@ -142,16 +85,14 @@ impl<C> Server<C> {
         self
     }
 
-    /// The bound UDP address (port is 0-assigned when configured with port 0).
     pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
         self.socket.local_addr()
     }
 }
 
-impl<C, IO> Server<C>
+impl<C> Server<C>
 where
-    IO: AsyncRead + AsyncWrite + Unpin + 'static,
-    C: Connector<Connection = IO> + Send + 'static,
+    C: Connector + 'static,
 {
     pub async fn run(&mut self) -> Result<()> {
         let socket = self.socket.clone();
@@ -163,7 +104,6 @@ where
         let self_tuning = self.tuning.clone();
         let half_close = self.relay.half_close_duration();
 
-        // Dispatch datagrams by conv to session tasks, creating sessions lazily.
         spawn(async move {
             let mut buf = vec![0u8; 65536];
             loop {
@@ -182,6 +122,9 @@ where
                             }
                             None => {
                                 let (tx, rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(256);
+                                // Deliver the triggering packet immediately instead of dropping it
+                                // and forcing an RTO retransmit on every new KCP session.
+                                let _ = tx.try_send((from, buf[..n].to_vec()));
                                 routes.lock().unwrap().insert(conv, tx);
                                 let shared = Arc::new(session::Shared::new(conv, &self_tuning));
                                 let stream = KcpStream::new(shared.clone());
@@ -198,64 +141,48 @@ where
                         }
                     }
                     Err(err) => {
-                        debug!("kcp listener recv error: {:?}", err);
+                        debug!("kcp listener recv error: {err:?}");
                     }
                 }
             }
         });
-        futures::future::pending::<()>().await;
+        std::future::pending::<()>().await;
         Ok(())
     }
 }
 
-async fn handle_session<IO, C>(
+async fn handle_session<C>(
     stream: KcpStream,
     acceptor: Option<tokio_rustls::TlsAcceptor>,
     connector: C,
-    passwd: Vec<u8>,
+    passwd: Arc<[u8]>,
     bandwidth: usize,
-    half_close: Option<std::time::Duration>,
+    half_close: Option<Duration>,
 ) where
-    IO: AsyncRead + AsyncWrite + Unpin + 'static,
-    C: Connector<Connection = IO> + Send + 'static,
+    C: Connector + 'static,
 {
-    static HS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let _ = HS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut io = match acceptor {
         Some(acceptor) => match acceptor.accept(stream).await {
             Ok(tls) => SessionIo::Tls(Box::new(tls)),
             Err(err) => {
-                trace!("kcp tls accept error: {:?}", err);
+                trace!("kcp tls accept error: {err:?}");
                 return;
             }
         },
         None => SessionIo::Plain(stream),
     };
-    // Authentication: [len u8][password]
-    let plen = match io.read_u8().await {
-        Ok(n) => n as usize,
-        Err(err) => {
-            trace!("kcp auth read error: {:?}", err);
+    match verify_auth_frame(&mut io, &passwd).await {
+        Ok(()) => trace!("kcp password accepted"),
+        Err(Error::WrongPassword) => {
+            debug!("kcp wrong password");
             return;
         }
-    };
-    let mut got = vec![0u8; plen];
-    if io.read_exact(&mut got).await.is_err() {
-        return;
+        Err(err) => {
+            trace!("kcp auth error: {err:?}");
+            return;
+        }
     }
-    let ok = got == passwd;
-    if let Err(err) = io.write_all(&[if ok { 0 } else { 1 }]).await {
-        trace!("kcp auth write error: {:?}", err);
-        return;
-    }
-    if !ok {
-        debug!("kcp wrong password");
-        return;
-    }
-    trace!("kcp password accepted");
-    // Reuse the generic relay machine: reads Addr, connects, replies flag.
-    let stream = Stream::new(io, connector, bandwidth).with_half_close_timeout(half_close);
-    if let Err(err) = stream.await {
-        trace!("kcp relay error: {:?}", err);
+    if let Err(err) = handle_stream(io, &connector, bandwidth, half_close).await {
+        trace!("kcp relay error: {err:?}");
     }
 }

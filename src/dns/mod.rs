@@ -270,7 +270,7 @@ where
     }
 }
 
-pub(crate) async fn query_once<C, IO>(mut connector: C, query: &[u8]) -> io::Result<Vec<u8>>
+pub(crate) async fn query_once<C, IO>(connector: C, query: &[u8]) -> io::Result<Vec<u8>>
 where
     C: Connector<Connection = IO> + Send + 'static + Clone,
     IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -353,18 +353,7 @@ where
 
 /// Label-aligned suffix match for fakeip_filter entries.
 fn suffix_matches(domain: &str, entry: &str) -> bool {
-    let entry = entry
-        .trim_start_matches("*.")
-        .trim_start_matches('.')
-        .to_ascii_lowercase();
-    if entry.is_empty() {
-        return false;
-    }
-    let d = domain.to_ascii_lowercase();
-    if d == entry {
-        return true;
-    }
-    d.ends_with(&format!(".{entry}"))
+    crate::io_util::domain_suffix_match(domain, entry)
 }
 
 // ---------------------------------------------------------------- fakeip mode
@@ -666,7 +655,7 @@ impl DnsRelayStream {
                     last_err = e;
                     continue;
                 }
-                let mut buf = vec![0u8; 65536];
+                let mut buf = vec![0u8; 4096];
                 match tokio::time::timeout(Duration::from_secs(2), sock.recv(&mut buf)).await {
                     Ok(Ok(n)) => {
                         buf.truncate(n);

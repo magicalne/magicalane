@@ -17,7 +17,6 @@ use std::{
     time::Duration,
 };
 
-use futures::future::BoxFuture;
 use lib::{
     config::{GroupSpec, RoutingRule, RoutingSpec},
     connector::{Connector, DirectConnector},
@@ -51,33 +50,30 @@ fn format_addr(a: &Addr) -> String {
 impl Connector for TagConnector {
     type Connection = DuplexStream;
 
-    fn connect(&mut self, a: Addr) -> BoxFuture<'static, io::Result<Self::Connection>> {
+    async fn connect(&self, a: Addr) -> io::Result<Self::Connection> {
         let tag = self.tag;
         let dst = format_addr(&a);
-        Box::pin(async move {
-            let (client, mut server) = tokio::io::duplex(4096);
-            tokio::spawn(async move {
-                let mut req = [0u8; 256];
-                let n = match tokio::time::timeout(Duration::from_secs(5), server.read(&mut req))
-                    .await
-                {
-                    Ok(Ok(n)) => n,
-                    _ => return,
-                };
-                let body = format!("via:{tag}:{dst}");
-                let resp = if req[..n].starts_with(b"GET ") {
-                    format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    )
-                } else {
-                    body
-                };
-                let _ = server.write_all(resp.as_bytes()).await;
-                let _ = server.shutdown().await;
-            });
-            Ok(client)
-        })
+        let (client, mut server) = tokio::io::duplex(4096);
+        tokio::spawn(async move {
+            let mut req = [0u8; 256];
+            let n = match tokio::time::timeout(Duration::from_secs(5), server.read(&mut req)).await
+            {
+                Ok(Ok(n)) => n,
+                _ => return,
+            };
+            let body = format!("via:{tag}:{dst}");
+            let resp = if req[..n].starts_with(b"GET ") {
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            } else {
+                body
+            };
+            let _ = server.write_all(resp.as_bytes()).await;
+            let _ = server.shutdown().await;
+        });
+        Ok(client)
     }
 }
 

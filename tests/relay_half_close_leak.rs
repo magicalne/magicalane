@@ -46,7 +46,7 @@ fn fd_count() -> usize {
 
 #[tokio::test]
 async fn quic_half_close_relays_reaped_and_healthy_idle_preserved() -> anyhow::Result<()> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    lib::install_default_crypto_provider();
 
     let tuning = RelayTuning {
         half_close_timeout: 1,
@@ -128,7 +128,7 @@ async fn quic_half_close_relays_reaped_and_healthy_idle_preserved() -> anyhow::R
     let key_path = dir.join("server.key");
     let ca_path = dir.join("ca.pem");
     std::fs::write(&cert_path, cert.cert.pem())?;
-    std::fs::write(&key_path, cert.key_pair.serialize_pem())?;
+    std::fs::write(&key_path, cert.signing_key.serialize_pem())?;
     std::fs::write(&ca_path, cert.cert.pem())?;
 
     let local = LocalConnector::default().with_relay_tuning(tuning);
@@ -154,7 +154,7 @@ async fn quic_half_close_relays_reaped_and_healthy_idle_preserved() -> anyhow::R
         None,
     )
     .await?;
-    let mut connector = QuicConnector::new(quic_client);
+    let connector = QuicConnector::new(quic_client);
 
     // Warm up the shared QUIC connection so baseline fd count is steady.
     {

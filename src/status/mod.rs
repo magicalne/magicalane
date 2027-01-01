@@ -431,7 +431,7 @@ async fn probe_once(connector: &TunnelConnector, url: &str, timeout: Duration) -
     };
     let addr = crate::httpfetch::url_addr(&u);
     let fut = async move {
-        let mut c = connector.clone();
+        let c = connector.clone();
         let stream = c
             .connect(addr)
             .await

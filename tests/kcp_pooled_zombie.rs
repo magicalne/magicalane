@@ -25,7 +25,7 @@ async fn pooled_zombie_falls_back_to_fresh_handshake() -> anyhow::Result<()> {
     unsafe {
         std::env::set_var("MAGICALANE_TEST_KCP_IDLE_SECS", "1")
     };
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    lib::install_default_crypto_provider();
 
     // --- origin echo
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
@@ -58,7 +58,7 @@ async fn pooled_zombie_falls_back_to_fresh_handshake() -> anyhow::Result<()> {
     let key_path = dir.join("server.key");
     let ca_path = dir.join("ca.pem");
     std::fs::write(&cert_path, cert.cert.pem())?;
-    std::fs::write(&key_path, cert.key_pair.serialize_pem())?;
+    std::fs::write(&key_path, cert.signing_key.serialize_pem())?;
     std::fs::write(&ca_path, cert.cert.pem())?;
 
     let mut server = KcpServer::new(
@@ -86,9 +86,8 @@ async fn pooled_zombie_falls_back_to_fresh_handshake() -> anyhow::Result<()> {
     // --- sanity: a connect works while everything is fresh
     let addr = lib::socks5::proto::Addr::SocketAddr(origin);
     {
-        let mut c = connector.clone();
-        let mut io =
-            tokio::time::timeout(Duration::from_secs(10), c.connect(addr.clone())).await??;
+        let mut io = tokio::time::timeout(Duration::from_secs(10), connector.connect(addr.clone()))
+            .await??;
         io.write_all(b"ping").await?;
         io.flush().await?;
         let mut buf = [0u8; 4];
@@ -103,8 +102,7 @@ async fn pooled_zombie_falls_back_to_fresh_handshake() -> anyhow::Result<()> {
 
     // --- the pin: connect must transparently fall back to a fresh
     // handshake instead of surfacing the zombie's EOF error
-    let mut c = connector.clone();
-    let io = tokio::time::timeout(Duration::from_secs(15), c.connect(addr.clone()))
+    let io = tokio::time::timeout(Duration::from_secs(15), connector.connect(addr.clone()))
         .await
         .expect("15s bound")
         .expect(

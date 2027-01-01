@@ -1,6 +1,5 @@
-use std::io;
+use std::{future::Future, io, sync::Arc};
 
-use futures::future::BoxFuture;
 use log::debug;
 #[cfg(target_os = "linux")]
 use log::warn;
@@ -58,9 +57,6 @@ fn setsockopt_int(
 
 /// Apply `SO_KEEPALIVE` with explicit idle / interval / probe-count
 /// parameters from `[tuning.relay]` (`keepalive_idle == 0` disables it).
-///
-/// Uses raw `setsockopt` for the same reason as `set_socket_mark`:
-/// `socket2` gates `TcpKeepalive::with_retries` behind its `"all"` feature.
 pub fn apply_tcp_keepalive<S: std::os::unix::io::AsRawFd>(
     sock: &S,
     relay: &RelayTuning,
@@ -109,10 +105,10 @@ pub fn read_tcp_keepalive<S: std::os::unix::io::AsRawFd>(
     Ok((on, idle, intvl, cnt))
 }
 
-pub trait Connector: Clone {
-    type Connection: AsyncRead + AsyncWrite + Unpin;
+pub trait Connector: Clone + Send + Sync {
+    type Connection: AsyncRead + AsyncWrite + Unpin + Send + 'static;
 
-    fn connect(&mut self, a: Addr) -> BoxFuture<'static, io::Result<Self::Connection>>;
+    fn connect(&self, a: Addr) -> impl Future<Output = io::Result<Self::Connection>> + Send;
 }
 
 /// Server-side connector to real destinations. With a resolver, domain
@@ -120,12 +116,12 @@ pub trait Connector: Clone {
 /// racing `[dns] upstream`); without one, the system resolver is used.
 #[derive(Clone, Default)]
 pub struct LocalConnector {
-    resolver: Option<std::sync::Arc<crate::dns::resolve::Resolver>>,
+    resolver: Option<Arc<crate::dns::resolve::Resolver>>,
     relay: RelayTuning,
 }
 
 impl LocalConnector {
-    pub fn new(resolver: std::sync::Arc<crate::dns::resolve::Resolver>) -> Self {
+    pub fn new(resolver: Arc<crate::dns::resolve::Resolver>) -> Self {
         Self {
             resolver: Some(resolver),
             relay: RelayTuning::default(),
@@ -139,13 +135,7 @@ impl LocalConnector {
 }
 
 /// Bound on the server's connect to a destination, as ONE deadline
-/// covering name resolution and every address tried. The kernel's own
-/// SYN retry budget is ~2 minutes; a blackholed destination held the
-/// relay open — and the client's relay-open handshake with it — for that
-/// long, which on the production gateway meant hundreds of minute-long
-/// waits an hour. Per-address bounds multiply: a two-address name that
-/// blackholes both took 2 x 10 s = the client's whole 20 s window. Ten
-/// seconds covers any real connect.
+/// covering name resolution and every address tried.
 const REMOTE_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 fn timed_out() -> io::Error {
@@ -154,7 +144,7 @@ fn timed_out() -> io::Error {
 
 /// Resolve `host` (or look it up via the system resolver) before `deadline`.
 async fn resolve_before(
-    resolver: &Option<std::sync::Arc<crate::dns::resolve::Resolver>>,
+    resolver: &Option<Arc<crate::dns::resolve::Resolver>>,
     host: &str,
     port: u16,
     deadline: tokio::time::Instant,
@@ -191,29 +181,25 @@ async fn connect_before(
 impl Connector for LocalConnector {
     type Connection = TcpStream;
 
-    fn connect(&mut self, a: Addr) -> BoxFuture<'static, io::Result<Self::Connection>> {
-        let resolver = self.resolver.clone();
-        let relay = self.relay;
-        Box::pin(async move {
-            let deadline = tokio::time::Instant::now() + REMOTE_CONNECT_TIMEOUT;
-            let stream = match a {
-                Addr::SocketAddr(addr) => connect_before(addr, deadline).await?,
-                Addr::DomainName(host, port) => {
-                    let host = String::from_utf8_lossy(&host).into_owned();
-                    let addrs = resolve_before(&resolver, &host, port, deadline).await?;
-                    connect_first(&addrs, deadline).await?
-                }
-            };
-            if let Err(e) = apply_tcp_keepalive(&stream, &relay) {
-                debug!("local: set tcp keepalive failed: {e}");
+    async fn connect(&self, a: Addr) -> io::Result<Self::Connection> {
+        let deadline = tokio::time::Instant::now() + REMOTE_CONNECT_TIMEOUT;
+        let stream = match a {
+            Addr::SocketAddr(addr) => connect_before(addr, deadline).await?,
+            Addr::DomainName(host, port) => {
+                let host = String::from_utf8_lossy(&host);
+                let addrs = resolve_before(&self.resolver, &host, port, deadline).await?;
+                connect_first(&addrs, deadline).await?
             }
-            Ok(stream)
-        })
+        };
+        let _ = stream.set_nodelay(true);
+        if let Err(e) = apply_tcp_keepalive(&stream, &self.relay) {
+            debug!("local: set tcp keepalive failed: {e}");
+        }
+        Ok(stream)
     }
 }
 
-/// Try addresses in order; first success wins. Shares one deadline, so
-/// several dead addresses cannot stack their timeouts.
+/// Try addresses in order; first success wins. Shares one deadline.
 async fn connect_first(
     addrs: &[std::net::SocketAddr],
     deadline: tokio::time::Instant,
@@ -231,30 +217,21 @@ async fn connect_first(
     Err(last)
 }
 
-/// Direct-route connector for the split-routing client: resolves the
-/// domain LOCALLY (optional explicit resolver; system resolver by
-/// default) and connects with a dual-stack socket stamped with
-/// SO_MARK_DIRECT so the interception rules let it pass. The local
-/// resolution is what gives direct-routed domains their correct
-/// in-country CDN affinity.
+/// Direct-route connector for the split-routing client.
 #[derive(Clone)]
 pub struct DirectConnector {
-    /// Layered resolver: cache -> /etc/hosts -> racing upstream probes.
-    /// Upstream sockets are SO_MARK'd so interception rules pass them.
-    resolver: std::sync::Arc<crate::dns::resolve::Resolver>,
+    resolver: Arc<crate::dns::resolve::Resolver>,
     relay: RelayTuning,
 }
 
 impl DirectConnector {
-    /// `resolver`: configured list (single value or racing list); None
-    /// uses every nameserver in /etc/resolv.conf.
     pub fn new(resolver: Option<Vec<std::net::SocketAddr>>) -> Self {
         let list = match resolver {
             Some(l) if !l.is_empty() => l,
             _ => crate::dns::resolve::nameservers(),
         };
         Self {
-            resolver: std::sync::Arc::new(crate::dns::resolve::Resolver::new(list, None)),
+            resolver: Arc::new(crate::dns::resolve::Resolver::new(list, None)),
             relay: RelayTuning::default(),
         }
     }
@@ -272,14 +249,11 @@ impl DirectConnector {
         self.resolver.resolve(host, port).await
     }
 
-    /// Shared layered resolver (used by the fake-IP filter path).
-    pub fn resolver(&self) -> std::sync::Arc<crate::dns::resolve::Resolver> {
+    pub fn resolver(&self) -> Arc<crate::dns::resolve::Resolver> {
         self.resolver.clone()
     }
 }
 
-/// SO_MARK via raw setsockopt (avoids socket2's "all" feature).
-/// Linux-only: the mark exists to bypass our own iptables interception.
 #[cfg(target_os = "linux")]
 fn set_socket_mark(socket: &socket2::Socket, mark: libc::c_int) -> io::Result<()> {
     use std::os::fd::AsRawFd as _;
@@ -302,33 +276,25 @@ fn set_socket_mark(socket: &socket2::Socket, mark: libc::c_int) -> io::Result<()
 impl Connector for DirectConnector {
     type Connection = TcpStream;
 
-    fn connect(&mut self, a: Addr) -> BoxFuture<'static, io::Result<Self::Connection>> {
-        let resolver = self.resolver.clone();
-        let relay = self.relay;
-        Box::pin(async move {
-            match a {
-                Addr::SocketAddr(addr) => connect_marked(&[addr], &relay).await,
-                Addr::DomainName(host, port) => {
-                    let host = String::from_utf8_lossy(&host).into_owned();
-                    let this = DirectConnector { resolver, relay };
-                    let addrs = this.resolve(&host, port).await?;
-                    if addrs.is_empty() {
-                        return Err(io::Error::new(io::ErrorKind::NotFound, "no addresses"));
-                    }
-                    // Probe results carry port 0; stamp the real target port.
-                    let addrs: Vec<_> = addrs
-                        .into_iter()
-                        .map(|a| std::net::SocketAddr::new(a.ip(), port))
-                        .collect();
-                    debug!("direct: {host}:{port} -> {addrs:?}");
-                    connect_marked(&addrs, &relay).await
+    async fn connect(&self, a: Addr) -> io::Result<Self::Connection> {
+        match a {
+            Addr::SocketAddr(addr) => connect_marked(&[addr], &self.relay).await,
+            Addr::DomainName(host, port) => {
+                let host = String::from_utf8_lossy(&host);
+                let mut addrs = self.resolve(&host, port).await?;
+                if addrs.is_empty() {
+                    return Err(io::Error::new(io::ErrorKind::NotFound, "no addresses"));
                 }
+                for a in &mut addrs {
+                    a.set_port(port);
+                }
+                debug!("direct: {host}:{port} -> {addrs:?}");
+                connect_marked(&addrs, &self.relay).await
             }
-        })
+        }
     }
 }
 
-/// Connect to the first reachable address; socket carries SO_MARK_DIRECT.
 async fn connect_marked(
     addrs: &[std::net::SocketAddr],
     relay: &RelayTuning,
@@ -336,15 +302,16 @@ async fn connect_marked(
     let mut last = io::Error::new(io::ErrorKind::AddrNotAvailable, "no addresses to try");
     for addr in addrs {
         match tcp_stream_marked(*addr, relay).await {
-            Ok(s) => return Ok(s),
+            Ok(s) => {
+                let _ = s.set_nodelay(true);
+                return Ok(s);
+            }
             Err(e) => last = e,
         }
     }
     Err(last)
 }
 
-/// TcpStream::connect equivalent with SO_MARK set before connect(2).
-/// Handles the EINPROGRESS dance for non-blocking connects.
 async fn tcp_stream_marked(
     addr: std::net::SocketAddr,
     relay: &RelayTuning,
@@ -368,9 +335,7 @@ async fn tcp_stream_marked(
             if e.raw_os_error() == Some(libc::EINPROGRESS)
                 || e.kind() == io::ErrorKind::WouldBlock =>
         {
-            // EINPROGRESS: wait for the socket to become writable.
             let stream = TcpStream::from_std(socket.into())?;
-            let stream = stream;
             tokio::time::timeout(Duration::from_secs(10), stream.writable())
                 .await
                 .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "direct connect timeout"))??;
@@ -416,10 +381,8 @@ impl QuicConnector {
 impl Connector for QuicConnector {
     type Connection = QuicStream;
 
-    fn connect(&mut self, a: Addr) -> BoxFuture<'static, io::Result<Self::Connection>> {
-        let client = self.quic_client.clone();
-        let stream = client.open_bi(a);
-        Box::pin(stream)
+    async fn connect(&self, a: Addr) -> io::Result<Self::Connection> {
+        self.quic_client.open_bi(a).await
     }
 }
 
@@ -439,33 +402,29 @@ mod tests {
             }
         });
 
-        // Default tuning on LocalConnector: 60s / 15s / 5.
-        let mut local_def = LocalConnector::default();
+        let local_def = LocalConnector::default();
         let s = local_def.connect(Addr::SocketAddr(addr)).await.unwrap();
         assert_eq!(read_tcp_keepalive(&s).unwrap(), (true, 60, 15, 5));
 
-        // Custom tuning on LocalConnector.
         let custom = RelayTuning {
             half_close_timeout: 30,
             keepalive_idle: 25,
             keepalive_interval: 7,
             keepalive_retries: 3,
         };
-        let mut local_custom = LocalConnector::default().with_relay_tuning(custom);
+        let local_custom = LocalConnector::default().with_relay_tuning(custom);
         let s = local_custom.connect(Addr::SocketAddr(addr)).await.unwrap();
         assert_eq!(read_tcp_keepalive(&s).unwrap(), (true, 25, 7, 3));
 
-        // Custom tuning on DirectConnector (Remote::Direct path).
-        let mut direct = DirectConnector::new(None).with_relay_tuning(custom);
+        let direct = DirectConnector::new(None).with_relay_tuning(custom);
         let s = direct.connect(Addr::SocketAddr(addr)).await.unwrap();
         assert_eq!(read_tcp_keepalive(&s).unwrap(), (true, 25, 7, 3));
 
-        // Disabled keepalive (keepalive_idle = 0).
         let off = RelayTuning {
             keepalive_idle: 0,
             ..RelayTuning::default()
         };
-        let mut local_off = LocalConnector::default().with_relay_tuning(off);
+        let local_off = LocalConnector::default().with_relay_tuning(off);
         let s = local_off.connect(Addr::SocketAddr(addr)).await.unwrap();
         assert!(!read_tcp_keepalive(&s).unwrap().0);
     }

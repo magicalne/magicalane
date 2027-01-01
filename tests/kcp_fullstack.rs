@@ -50,7 +50,7 @@ async fn kcp_full_stack() -> anyhow::Result<()> {
     let key_path = dir.join("server.key");
     let ca_path = dir.join("ca.pem");
     std::fs::write(&cert_path, cert.cert.pem())?;
-    std::fs::write(&key_path, cert.key_pair.serialize_pem())?;
+    std::fs::write(&key_path, cert.signing_key.serialize_pem())?;
     std::fs::write(&ca_path, cert.cert.pem())?;
 
     // KCP server
@@ -78,12 +78,8 @@ async fn kcp_full_stack() -> anyhow::Result<()> {
 
     // One relay request to the origin via the connector (socks5 Addr).
     let addr = lib::socks5::proto::Addr::SocketAddr(origin);
-    let mut io = tokio::time::timeout(Duration::from_secs(10), {
-        let mut c = connector.clone();
-        let a = addr.clone();
-        async move { c.connect(a).await }
-    })
-    .await??;
+    let mut io =
+        tokio::time::timeout(Duration::from_secs(10), connector.connect(addr.clone())).await??;
 
     let payload: Vec<u8> = (0..3000u32).map(|i| (i % 247) as u8).collect();
     for chunk in payload.chunks(400) {
@@ -112,7 +108,7 @@ fn tempfile_dir() -> std::path::PathBuf {
 }
 
 fn lib_test_init() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    lib::install_default_crypto_provider();
 }
 
 #[allow(dead_code)]

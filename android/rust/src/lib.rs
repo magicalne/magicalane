@@ -123,83 +123,70 @@ struct AndroidRoutedConnector {
 impl Connector for AndroidRoutedConnector {
     type Connection = Remote<TunnelStream>;
 
-    fn connect(
-        &mut self,
-        a: socks5::proto::Addr,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = std::io::Result<Self::Connection>> + Send + 'static>,
-    > {
-        let pool = self.pool.clone();
-        let router = self.router.clone();
-        let tailscale = self.tailscale.clone();
-        let routing_override = self.routing_override.clone();
-        Box::pin(async move {
-            let addr = match &a {
+    async fn connect(&self, a: socks5::proto::Addr) -> std::io::Result<Self::Connection> {
+        let addr = match &a {
+            socks5::proto::Addr::SocketAddr(sa) => {
+                if let Some(dom) = self.router.fake_map.lookup_arc(sa.ip()) {
+                    socks5::proto::Addr::DomainName(dom.as_bytes().to_vec(), sa.port())
+                } else {
+                    a
+                }
+            }
+            socks5::proto::Addr::DomainName(_, _) => a,
+        };
+        let (ts_port, ts_token, is_ts, ts_fb) = {
+            let ts = self.tailscale.read().unwrap();
+            let hit = match &addr {
+                socks5::proto::Addr::SocketAddr(sa) => ts.is_tailnet_ip(sa.ip()),
+                socks5::proto::Addr::DomainName(h, _) => {
+                    ts.is_tailnet_domain(&String::from_utf8_lossy(h))
+                }
+            };
+            (
+                ts.socks_port,
+                ts.bridge_token.clone(),
+                hit,
+                ts.route_via_proxy_fallback,
+            )
+        };
+        if is_ts {
+            if ts_port != 0 {
+                let s =
+                    magicalane::tun::dial_local_socks5(ts_port, &addr, ts_token.as_deref()).await?;
+                return Ok(Remote::Direct(s));
+            }
+            if ts_fb {
+                let stream = self.pool.connect(None, addr, None).await?;
+                return Ok(Remote::Tunnel(stream));
+            }
+        }
+        let ov = *self.routing_override.read().unwrap();
+        let decision = match ov {
+            RoutingModeOverride::Global => magicalane::routing::Decision::proxy(),
+            RoutingModeOverride::Direct => magicalane::routing::Decision::direct(),
+            RoutingModeOverride::Rules => match &addr {
                 socks5::proto::Addr::SocketAddr(sa) => {
-                    if let Some(dom) = router.fake_map.lookup(sa.ip()) {
-                        socks5::proto::Addr::DomainName(dom.into_bytes(), sa.port())
-                    } else {
-                        a.clone()
-                    }
+                    self.router.routing.decide(Target::Ip(sa.ip()))
                 }
-                socks5::proto::Addr::DomainName(_, _) => a.clone(),
-            };
-            let (ts_port, ts_token, is_ts, ts_fb) = {
-                let ts = tailscale.read().unwrap();
-                let hit = match &addr {
-                    socks5::proto::Addr::SocketAddr(sa) => ts.is_tailnet_ip(sa.ip()),
-                    socks5::proto::Addr::DomainName(h, _) => {
-                        ts.is_tailnet_domain(&String::from_utf8_lossy(h))
-                    }
-                };
-                (
-                    ts.socks_port,
-                    ts.bridge_token.clone(),
-                    hit,
-                    ts.route_via_proxy_fallback,
-                )
-            };
-            if is_ts {
-                if ts_port != 0 {
-                    let s = magicalane::tun::dial_local_socks5(ts_port, &addr, ts_token.as_deref())
-                        .await?;
-                    return Ok(Remote::Direct(s));
-                }
-                if ts_fb {
-                    let stream = pool.connect(None, addr, None).await?;
-                    return Ok(Remote::Tunnel(stream));
-                }
+                socks5::proto::Addr::DomainName(h, _) => self
+                    .router
+                    .routing
+                    .decide(Target::Domain(&String::from_utf8_lossy(h))),
+            },
+        };
+        match decision.action {
+            Action::Direct => {
+                let out = self.router.direct.connect(addr).await?;
+                Ok(Remote::Direct(out))
             }
-            let ov = *routing_override.read().unwrap();
-            let (routed_addr, decision) = match ov {
-                RoutingModeOverride::Global => (addr, magicalane::routing::Decision::proxy()),
-                RoutingModeOverride::Direct => (addr, magicalane::routing::Decision::direct()),
-                RoutingModeOverride::Rules => match &addr {
-                    socks5::proto::Addr::SocketAddr(sa) => {
-                        (addr.clone(), router.routing.decide(Target::Ip(sa.ip())))
-                    }
-                    socks5::proto::Addr::DomainName(h, _) => (
-                        addr.clone(),
-                        router
-                            .routing
-                            .decide(Target::Domain(&String::from_utf8_lossy(h))),
-                    ),
-                },
-            };
-            match decision.action {
-                Action::Direct => {
-                    let mut direct = router.direct.clone();
-                    let out = direct.connect(routed_addr).await?;
-                    Ok(Remote::Direct(out))
-                }
-                Action::Proxy => {
-                    let stream = pool
-                        .connect(decision.server.as_deref(), routed_addr, None)
-                        .await?;
-                    Ok(Remote::Tunnel(stream))
-                }
+            Action::Proxy => {
+                let stream = self
+                    .pool
+                    .connect(decision.server.as_deref(), addr, None)
+                    .await?;
+                Ok(Remote::Tunnel(stream))
             }
-        })
+        }
     }
 }
 
@@ -239,8 +226,7 @@ fn global_err() -> &'static Mutex<Option<String>> {
 
 fn ensure_init() {
     INIT_DONE.get_or_init(|| {
-        #[allow(deprecated)]
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        magicalane::install_default_crypto_provider();
         let android = android_logger::AndroidLogger::new(
             android_logger::Config::default()
                 .with_max_level(log::LevelFilter::Debug)
@@ -626,7 +612,7 @@ async fn start_common(
     // Start rule providers.
     for p in routing_cfg.provider.clone() {
         let engine = engine.clone();
-        let mut direct = direct.clone();
+        let direct = direct.clone();
         let pool = pool.clone();
         let interval = Duration::from_secs(p.interval.unwrap_or(86400));
         let via_direct = p.via.as_deref() == Some("direct");
@@ -701,9 +687,9 @@ async fn start_common(
     }));
 
     let mode = if let Some(fd) = tun_fd {
-        let dns_mode = match tproxy_cfg.dns_mode() {
-            "off" => "fakeip".to_string(),
-            other => other.to_string(),
+        let dns_mode = match tproxy_cfg.dns_mode_enum() {
+            magicalane::config::DnsMode::Off => magicalane::config::DnsMode::FakeIp,
+            other => other,
         };
         let aaaa = routing_cfg
             .aaaa

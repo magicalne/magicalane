@@ -625,11 +625,11 @@ pub fn apply(spec: &RuleSpec) -> io::Result<()> {
     }
     // v6 mirror (best effort; fake tokens only need local interception,
     // so v4-only clients can also route v6 through the tunnel).
-    if v6_plane_wanted() {
-        if let Err(err) = apply_v6(spec) {
-            warn!("v6 plane skipped: {err}");
-            teardown_v6();
-        }
+    if v6_plane_wanted()
+        && let Err(err) = apply_v6(spec)
+    {
+        warn!("v6 plane skipped: {err}");
+        teardown_v6();
     }
 
     info!(

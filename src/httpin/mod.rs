@@ -8,6 +8,7 @@
 use std::{
     io,
     net::{IpAddr, SocketAddr},
+    sync::Arc,
 };
 
 use bytes::BytesMut;
@@ -17,21 +18,25 @@ use tokio::{
     net::TcpStream,
 };
 
-use crate::{connector::Connector, proxy::Proxy, socks5::proto::Addr};
+use crate::{
+    connector::Connector,
+    io_util::{ct_eq, starts_with_ignore_ascii_case},
+    proxy::{Proxy, RelayRole},
+    socks5::proto::Addr,
+};
 
 const MAX_HEAD: usize = 16 * 1024;
 
 /// Serve one HTTP-proxy connection to completion. `users`: when
 /// non-empty, Proxy-Authorization (Basic) is required.
-pub async fn handle<C, IO>(
+pub async fn handle<C>(
     stream: TcpStream,
     connector: C,
-    users: Vec<(String, String)>,
+    users: Arc<[(String, String)]>,
     bandwidth: usize,
 ) -> io::Result<()>
 where
-    C: Connector<Connection = IO> + Send + 'static + Clone,
-    IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    C: Connector + 'static,
 {
     handle_with_timeout(
         stream,
@@ -43,34 +48,36 @@ where
     .await
 }
 
-pub async fn handle_with_timeout<C, IO>(
+pub async fn handle_with_timeout<C>(
     mut stream: TcpStream,
-    mut connector: C,
-    users: Vec<(String, String)>,
+    connector: C,
+    users: Arc<[(String, String)]>,
     bandwidth: usize,
     half_close_timeout: Option<std::time::Duration>,
 ) -> io::Result<()>
 where
-    C: Connector<Connection = IO> + Send + 'static + Clone,
-    IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    C: Connector + 'static,
 {
-    let mut buf = BytesMut::new();
-    // Read until end of the request head.
-    loop {
-        let mut tmp = vec![0u8; 2048];
-        let n = stream.read(&mut tmp).await?;
+    let mut buf = BytesMut::with_capacity(2048);
+    let mut scan_from = 0usize;
+    let head_end = loop {
+        let n = stream.read_buf(&mut buf).await?;
         if n == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "client closed",
             ));
         }
-        buf.extend_from_slice(&tmp[..n]);
-        if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() > MAX_HEAD {
-            break;
+        if let Some(pos) = buf[scan_from..].windows(4).position(|w| w == b"\r\n\r\n") {
+            break scan_from + pos + 4;
         }
-    }
-    let head = buf.split_to(buf.len()).freeze();
+        if buf.len() > MAX_HEAD {
+            break buf.len();
+        }
+        scan_from = buf.len().saturating_sub(3);
+    };
+    let head = buf.split_to(head_end).freeze();
+    let trailing = buf;
     let text = String::from_utf8_lossy(&head);
     let mut lines = text.split("\r\n");
     let request_line = lines.next().unwrap_or("");
@@ -87,7 +94,7 @@ where
     if !users.is_empty() {
         let ok = text
             .lines()
-            .find(|l| l.to_ascii_lowercase().starts_with("proxy-authorization:"))
+            .find(|l| starts_with_ignore_ascii_case(l, "proxy-authorization:"))
             .and_then(|l| l.split_once(' '))
             .map(|(_, v)| {
                 let mut it = v.trim().splitn(2, ' ');
@@ -96,15 +103,17 @@ where
                     return false;
                 }
                 use base64::Engine as _;
-                let decoded = base64::engine::general_purpose::STANDARD
-                    .decode(b64.trim())
-                    .ok()
-                    .and_then(|v| String::from_utf8(v).ok())
-                    .unwrap_or_default();
-                let Some((u, p)) = decoded.split_once(':') else {
+                let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(b64.trim())
+                else {
                     return false;
                 };
-                users.iter().any(|(uu, pp)| uu == u && pp == p)
+                let Some(colon) = decoded.iter().position(|&b| b == b':') else {
+                    return false;
+                };
+                let (u, p) = (&decoded[..colon], &decoded[colon + 1..]);
+                users
+                    .iter()
+                    .any(|(uu, pp)| ct_eq(u, uu.as_bytes()) && ct_eq(p, pp.as_bytes()))
             })
             .unwrap_or(false);
         if !ok {
@@ -127,7 +136,7 @@ where
             }
         };
         debug!("httpin: CONNECT {addr:?}");
-        let remote = match connector.connect(addr.clone()).await {
+        let mut remote = match connector.connect(addr.clone()).await {
             Ok(r) => r,
             Err(e) => {
                 debug!("httpin: connect {addr:?} failed: {e}");
@@ -139,9 +148,13 @@ where
             .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
             .await?;
         stream.flush().await?;
+        if !trailing.is_empty() {
+            remote.write_all(&trailing).await?;
+            remote.flush().await?;
+        }
         let proxy = Proxy::new(stream, remote, bandwidth)
             .with_half_close_timeout(half_close_timeout)
-            .with_label("httpin");
+            .with_role(RelayRole::HttpIn);
         let _ = std::pin::pin!(proxy).await;
         return Ok(());
     }
@@ -164,10 +177,9 @@ where
             }
         }
         None => {
-            // Origin-form needs a Host header.
             let host_header = text
                 .lines()
-                .find(|l| l.to_ascii_lowercase().starts_with("host:"))
+                .find(|l| starts_with_ignore_ascii_case(l, "host:"))
                 .and_then(|l| l.split_once(':'))
                 .map(|(_, v)| v.trim().to_string());
             match host_header.as_deref().and_then(|h| parse_host_port(h, 80)) {
@@ -189,8 +201,6 @@ where
             return Ok(());
         }
     };
-    // Rewrite absolute-form to origin-form: upstreams expect
-    // "GET /path HTTP/1.1", not "GET http://host/path HTTP/1.1".
     let path = match target.split_once("://") {
         Some((_, rest)) => match rest.find('/') {
             Some(i) => &rest[i..],
@@ -199,24 +209,28 @@ where
         None => target,
     };
     let version = parts.next().unwrap_or("HTTP/1.1");
-    let new_line = format!("{method} {path} {version}\r\n");
-    let mut out = new_line.into_bytes();
-    // everything after the original request line
+    let mut out = Vec::with_capacity(head.len() + trailing.len() + 16);
+    out.extend_from_slice(method.as_bytes());
+    out.push(b' ');
+    out.extend_from_slice(path.as_bytes());
+    out.push(b' ');
+    out.extend_from_slice(version.as_bytes());
+    out.extend_from_slice(b"\r\n");
     if let Some(pos) = head.iter().position(|&b| b == b'\n') {
         out.extend_from_slice(&head[pos + 1..]);
+    }
+    if !trailing.is_empty() {
+        out.extend_from_slice(&trailing);
     }
     remote.write_all(&out).await?;
     remote.flush().await?;
     let proxy = Proxy::new(stream, remote, bandwidth)
         .with_half_close_timeout(half_close_timeout)
-        .with_label("httpin");
+        .with_role(RelayRole::HttpIn);
     let _ = std::pin::pin!(proxy).await;
     Ok(())
 }
 
-/// Convert a parsed `(host, port)` into `Addr::SocketAddr` when `host`
-/// is an IP literal so IP/CIDR/GeoIP rules match cleanly and upstreams
-/// skip unnecessary DNS resolution; otherwise `Addr::DomainName`.
 fn host_to_addr(host: String, port: u16) -> Addr {
     if let Ok(ip) = host.parse::<IpAddr>() {
         Addr::SocketAddr(SocketAddr::new(ip, port))
@@ -225,13 +239,11 @@ fn host_to_addr(host: String, port: u16) -> Addr {
     }
 }
 
-/// `host:port` / `host` (v6 `[..]:port`) -> (host, port); None on junk.
 fn parse_host_port(s: &str, default_port: u16) -> Option<(String, u16)> {
     if s.is_empty() {
         return None;
     }
     if let Some(rest) = s.strip_prefix('[') {
-        // [v6]:port
         let (host, port) = rest.split_once(']')?;
         let port = match port.strip_prefix(':') {
             Some(p) => p.parse().ok()?,
@@ -241,10 +253,7 @@ fn parse_host_port(s: &str, default_port: u16) -> Option<(String, u16)> {
     }
     match s.rsplit_once(':') {
         Some((h, p)) if !h.contains(':') && !p.is_empty() => {
-            let port = match p.parse() {
-                Ok(p) => p,
-                Err(_) => return None,
-            };
+            let port = p.parse().ok()?;
             Some((h.to_string(), port))
         }
         _ => Some((s.to_string(), default_port)),

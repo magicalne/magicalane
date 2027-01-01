@@ -1,30 +1,30 @@
 use anyhow::{Context, Result};
+use clap::Parser;
 use lib::config::{Config, Kind, Protocol};
 
 use lib::generate_key_and_cert_pem;
 use std::net::ToSocketAddrs;
-use structopt::StructOpt;
 
-#[derive(Debug, StructOpt)]
-#[structopt(name = "magicalane", about = "A quic proxy.")]
+#[derive(Debug, Parser)]
+#[command(name = "magicalane", about = "A quic proxy.")]
 struct Opt {
-    #[structopt(long)]
+    #[arg(long)]
     config: String,
     /// Serve this client config as a one-time `.mgl` bundle with a terminal QR code
     /// so Magicalane Android can import config + CA certs + rule lists in one scan.
-    #[structopt(long)]
+    #[arg(long)]
     share: bool,
     /// Print an offline `magicalane://import?b=...` QR code (works for small configs).
-    #[structopt(long)]
+    #[arg(long)]
     qr_offline: bool,
     /// Export this client config (with referenced certs/lists) to a `.mgl` bundle file.
-    #[structopt(long)]
+    #[arg(long)]
     export: Option<String>,
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let opt: Opt = Opt::from_args();
+    let opt = Opt::parse();
     if let Some(out_path) = opt.export {
         let bundle = lib::bundle::pack_config_file(std::path::Path::new(&opt.config))?;
         let bytes = lib::bundle::encode_mgl(&bundle)?;
@@ -44,15 +44,15 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     let config_path = opt.config.clone();
-    let content = std::fs::read(&opt.config)?;
-    let config: Config = toml::from_slice(&content)?;
+    let content = std::fs::read_to_string(&opt.config)?;
+    let config: Config = toml::from_str(&content)?;
 
     start_with_config(config, Some(config_path)).await?;
     Ok(())
 }
 
 fn install_crypto_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    lib::install_default_crypto_provider();
 }
 
 async fn start_with_config(config: Config, config_path: Option<String>) -> Result<()> {
@@ -98,21 +98,21 @@ async fn start_with_config(config: Config, config_path: Option<String>) -> Resul
     // system DNS, which would be intercepted by stale DNS redirect rules
     // from a crashed previous run (circular dependency: DNS needs the
     // tunnel, the tunnel needs DNS). Clearing first breaks the cycle.
-    if let Kind::Client { tproxy, .. } = &kind {
-        if tproxy.mode() == lib::config::TproxyMode::Tproxy {
-            lib::tproxy::rules::teardown(&lib::tproxy::rules::RuleSpec {
-                server_ip: "0.0.0.0".parse().unwrap(),
-                extra_server_ips: Vec::new(),
-                extra_server_ip6s: Vec::new(),
-                gateway: false,
-                tcp_port: tproxy.tcp_port,
-                udp_port: tproxy.udp_port,
-                socks_port: 0,
-                dns_port: tproxy.dns_port(),
-                server_ip6: None,
-                bypass_router: false,
-            });
-        }
+    if let Kind::Client { tproxy, .. } = &kind
+        && tproxy.mode() == lib::config::TproxyMode::Tproxy
+    {
+        lib::tproxy::rules::teardown(&lib::tproxy::rules::RuleSpec {
+            server_ip: "0.0.0.0".parse().unwrap(),
+            extra_server_ips: Vec::new(),
+            extra_server_ip6s: Vec::new(),
+            gateway: false,
+            tcp_port: tproxy.tcp_port,
+            udp_port: tproxy.udp_port,
+            socks_port: 0,
+            dns_port: tproxy.dns_port(),
+            server_ip6: None,
+            bypass_router: false,
+        });
     }
 
     match kind {
@@ -336,10 +336,10 @@ async fn start_with_config(config: Config, config_path: Option<String>) -> Resul
                             _ => None,
                         }),
                 };
-                if let Some(ip) = ip {
-                    if !server_ips.contains(&ip) {
-                        server_ips.push(ip);
-                    }
+                if let Some(ip) = ip
+                    && !server_ips.contains(&ip)
+                {
+                    server_ips.push(ip);
                 }
             }
             // v6 addresses of every server (primary resolved first):
@@ -348,10 +348,10 @@ async fn start_with_config(config: Config, config_path: Option<String>) -> Resul
             // or the tunnel deadlocks on itself.
             let mut server_ip6s: Vec<std::net::Ipv6Addr> = Vec::new();
             let push6 = |a: Option<std::net::Ipv6Addr>, out: &mut Vec<std::net::Ipv6Addr>| {
-                if let Some(a) = a {
-                    if !out.contains(&a) {
-                        out.push(a);
-                    }
+                if let Some(a) = a
+                    && !out.contains(&a)
+                {
+                    out.push(a);
                 }
             };
             push6(
@@ -441,7 +441,7 @@ async fn run_client(
         lib::connector::DirectConnector::new(Some(direct_dns)).with_relay_tuning(relay_tuning);
     let direct_resolver = direct.resolver();
     let engine = std::sync::Arc::new(engine);
-    spawn_provider_tasks(
+    let mut provider_handles = spawn_provider_tasks(
         engine.clone(),
         routing_cfg.provider.clone(),
         direct.clone(),
@@ -467,15 +467,19 @@ async fn run_client(
             log::info!("routing: fakeip filter entries: {}", f.len());
         }
     }
-    // Persistence: restore tokens, periodic save, save on shutdown.
+    // Persistence: restore tokens, periodic save via async timer + spawn_blocking.
     if let Some(path) = routing_cfg.fakeip_cache.clone() {
         let restored = fake_map.load(&path);
         log::info!("routing: fakeip cache: restored {restored} entries from {path}");
         let map = fake_map.clone();
-        std::thread::spawn(move || {
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
+            tick.tick().await;
             loop {
-                std::thread::sleep(std::time::Duration::from_secs(30));
-                map.save(&path);
+                tick.tick().await;
+                let m = map.clone();
+                let p = path.clone();
+                let _ = tokio::task::spawn_blocking(move || m.save(&p)).await;
             }
         });
     }
@@ -713,99 +717,71 @@ async fn run_client(
     // SIGHUP: hot reload of the ROUTING layer (rules, providers, geoip
     // lists, fakeip filter). Transport/listener changes need a restart.
     let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
-    let reload_ctx = (
-        config_path.clone(),
-        engine.clone(),
-        fakeip_filter.clone(),
-        router.direct.clone(),
-    );
-    let connector_for_reload = pool.clone();
-    tokio::select! {
-        _ = sigterm.recv() => {},
-        _ = sigint.recv() => {},
-        _ = sighup.recv() => {
-            log::info!("SIGHUP: reloading routing configuration");
-            let (path, engine, filter, direct) = reload_ctx;
-            if let Some(path) = path {
-                match std::fs::read(&path)
-                    .map_err(|e| anyhow::anyhow!("read: {}", e))
-                    .and_then(|b| toml::from_slice::<lib::config::Config>(&b).map_err(|e| anyhow::anyhow!("parse: {}", e)))
-                {
-                    Ok(cfg) => {
-                        if let lib::config::Kind::Client { routing: Some(spec), .. } = &cfg.kind {
-                            if let Err(e) = engine.reload(spec) {
-                                log::warn!("SIGHUP: routing reload failed: {e}");
-                            } else {
-                                *filter.write().unwrap() =
-                                    spec.fakeip_filter.clone().unwrap_or_default();
-                                spawn_provider_tasks(
-                                    engine.clone(),
-                                    spec.provider.clone(),
-                                    direct.clone(),
-                                    connector_for_reload.clone(),
-                                );
-                                log::info!("SIGHUP: routing reloaded ({} rules' spec + {} providers)",
-                                    spec.rule.len(), spec.provider.len());
-                            }
-                        } else {
-                            log::warn!("SIGHUP: config has no routing section; nothing to reload");
-                        }
-                    }
-                    Err(e) => log::warn!("SIGHUP: config reload failed: {e}"),
-                }
-            } else {
-                log::warn!("SIGHUP: no config path known (embedded config?); cannot reload");
-            }
-            // After a reload we keep running (do not exit).
-            loop {
-                tokio::select! {
-                    _ = sigterm.recv() => break,
-                    _ = sigint.recv() => break,
-                    _ = sighup.recv() => {
-                        log::info!("SIGHUP: reload again");
-                        let (path, engine, filter, direct) = (config_path.clone(), engine.clone(), filter.clone(), direct.clone());
-                        if let Some(path) = &path {
-                            if let Some(cfg) = std::fs::read(path)
-                                .ok()
-                                .and_then(|b| toml::from_slice::<lib::config::Config>(&b).ok())
-                            {
-                                if let lib::config::Kind::Client { routing: Some(spec), .. } = &cfg.kind {
-                                    if engine.reload(spec).is_ok() {
-                                        *filter.write().unwrap() =
-                                            spec.fakeip_filter.clone().unwrap_or_default();
-                                        spawn_provider_tasks(
-                                            engine.clone(),
-                                            spec.provider.clone(),
-                                            direct.clone(),
-                                            connector_for_reload.clone(),
-                                        );
+    loop {
+        tokio::select! {
+            _ = sigterm.recv() => break,
+            _ = sigint.recv() => break,
+            _ = sighup.recv() => {
+                log::info!("SIGHUP: reloading routing configuration");
+                if let Some(path) = &config_path {
+                    match std::fs::read_to_string(path)
+                        .map_err(|e| anyhow::anyhow!("read: {e}"))
+                        .and_then(|s| toml::from_str::<lib::config::Config>(&s).map_err(|e| anyhow::anyhow!("parse: {e}")))
+                    {
+                        Ok(cfg) => {
+                            if let lib::config::Kind::Client { routing: Some(spec), .. } = &cfg.kind {
+                                if let Err(e) = engine.reload(spec) {
+                                    log::warn!("SIGHUP: routing reload failed: {e}");
+                                } else {
+                                    *fakeip_filter.write().unwrap() =
+                                        spec.fakeip_filter.clone().unwrap_or_default();
+                                    for h in provider_handles.drain(..) {
+                                        h.abort();
                                     }
+                                    provider_handles = spawn_provider_tasks(
+                                        engine.clone(),
+                                        spec.provider.clone(),
+                                        router.direct.clone(),
+                                        pool.clone(),
+                                    );
+                                    log::info!(
+                                        "SIGHUP: routing reloaded ({} rules + {} providers)",
+                                        spec.rule.len(),
+                                        spec.provider.len()
+                                    );
                                 }
+                            } else {
+                                log::warn!("SIGHUP: config has no routing section; nothing to reload");
                             }
                         }
+                        Err(e) => log::warn!("SIGHUP: config reload failed: {e}"),
                     }
+                } else {
+                    log::warn!("SIGHUP: no config path known (embedded config?); cannot reload");
                 }
             }
-        },
-        res = &mut socks_task => {
-            // socks server failed/exited without a signal
-            log::error!("socks/http server task ended unexpectedly: {res:?}");
-            if mode == TproxyMode::Tproxy {
-                lib::tproxy::rules::teardown(&lib::tproxy::rules::RuleSpec {
-                    server_ip: "0.0.0.0".parse().unwrap(),
-                    extra_server_ips: Vec::new(),
-                    extra_server_ip6s: Vec::new(),
-                    gateway: false,
-                    socks_port: 0,
-                    tcp_port: tproxy.tcp_port,
-                    udp_port: tproxy.udp_port,
-                    dns_port: tproxy.dns_port(),
-                    server_ip6: None,
-                    bypass_router: false,
-                });
+            res = &mut socks_task => {
+                log::error!("socks/http server task ended unexpectedly: {res:?}");
+                if mode == TproxyMode::Tproxy {
+                    lib::tproxy::rules::teardown(&lib::tproxy::rules::RuleSpec {
+                        server_ip: "0.0.0.0".parse().unwrap(),
+                        extra_server_ips: Vec::new(),
+                        extra_server_ip6s: Vec::new(),
+                        gateway: false,
+                        socks_port: 0,
+                        tcp_port: tproxy.tcp_port,
+                        udp_port: tproxy.udp_port,
+                        dns_port: tproxy.dns_port(),
+                        server_ip6: None,
+                        bypass_router: false,
+                    });
+                }
+                anyhow::bail!("socks server exited: {res:?}");
             }
-            anyhow::bail!("socks server exited: {res:?}");
         }
+    }
+    for h in provider_handles.drain(..) {
+        h.abort();
     }
     if let Some(path) = &routing_cfg.fakeip_cache {
         fake_map.save(path);
@@ -836,46 +812,48 @@ fn spawn_provider_tasks(
     providers: Vec<lib::config::ProviderSpec>,
     direct: lib::connector::DirectConnector,
     pool: lib::tunnel::ProxyPool,
-) {
+) -> Vec<tokio::task::JoinHandle<()>> {
+    let mut handles = Vec::with_capacity(providers.len());
     for p in providers {
         let engine = engine.clone();
-        let mut direct = direct.clone();
-        let mut pool = pool.clone();
+        let direct = direct.clone();
+        let pool = pool.clone();
         let interval = std::time::Duration::from_secs(p.interval.unwrap_or(86400));
         let via_direct = p.via.as_deref() == Some("direct");
         let name = p.name.clone();
         let url = p.url.clone();
-        tokio::spawn(async move {
+        handles.push(tokio::spawn(async move {
             loop {
-                match fetch_provider(url.as_str(), via_direct, &mut direct, &mut pool).await {
+                match fetch_provider(url.as_str(), via_direct, &direct, &pool).await {
                     Ok(text) => engine.update_provider(&name, &text),
                     Err(e) => log::warn!("provider {name:?} fetch failed: {e}"),
                 }
                 tokio::time::sleep(interval).await;
             }
-        });
+        }));
     }
+    handles
 }
 
 /// One provider fetch: URL -> body text.
 async fn fetch_provider(
     url: &str,
     via_direct: bool,
-    direct: &mut lib::connector::DirectConnector,
-    pool: &mut lib::tunnel::ProxyPool,
+    direct: &lib::connector::DirectConnector,
+    pool: &lib::tunnel::ProxyPool,
 ) -> anyhow::Result<String> {
     let u = lib::httpfetch::parse_url(url)?;
     let addr = lib::httpfetch::url_addr(&u);
     if via_direct {
         let stream = lib::connector::Connector::connect(direct, addr)
             .await
-            .map_err(|e| anyhow::anyhow!("direct connect: {}", e))?;
+            .map_err(|e| anyhow::anyhow!("direct connect: {e}"))?;
         fetch_on(stream, &u).await
     } else {
         let stream = pool
             .connect(None, addr, None)
             .await
-            .map_err(|e| anyhow::anyhow!("tunnel connect: {}", e))?;
+            .map_err(|e| anyhow::anyhow!("tunnel connect: {e}"))?;
         fetch_on(stream, &u).await
     }
 }

@@ -25,8 +25,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use rand::{Rng, thread_rng};
-use structopt::StructOpt;
+use clap::Parser;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -39,113 +38,84 @@ const CHUNK: usize = 64 * 1024;
 /// connect (error-path teardown churn).
 const UNREACHABLE_TARGET: &str = "127.0.0.1:1";
 
-#[derive(StructOpt)]
-#[structopt(name = "magabench", about = "magicalane transport benchmark")]
+#[derive(Parser)]
+#[command(name = "magabench", about = "magicalane transport benchmark")]
 enum Cmd {
     /// Benchmark origin: framed echo/bench server.
     Echo {
-        #[structopt(long, default_value = "0.0.0.0:9807")]
+        #[arg(long, default_value = "0.0.0.0:9807")]
         listen: String,
     },
     /// Multi-protocol test service: minimal HTTP + framed TCP echo + UDP echo.
-    /// Deployed on a backend-only network: if you can talk to it, your
-    /// traffic went through the tunnel.
     Serve {
-        /// HTTP listen port (0 = off).
-        #[structopt(long, default_value = "8080")]
+        #[arg(long, default_value = "8080")]
         http: u16,
-        /// Framed TCP echo port (0 = off).
-        #[structopt(long, default_value = "9001")]
+        #[arg(long, default_value = "9001")]
         tcp: u16,
-        /// UDP echo port (0 = off).
-        #[structopt(long, default_value = "9002")]
+        #[arg(long, default_value = "9002")]
         udp: u16,
     },
     /// Churn driver: open fresh proxied connections, do one tiny
-    /// request, drop; repeat. Samples a target pid's RSS / fd / thread
-    /// count per batch. Memory-leak repro harness for the server
-    /// binary (issue #29).
+    /// request, drop; repeat.
     Churn {
-        #[structopt(long, default_value = "127.0.0.1:1080")]
+        #[arg(long, default_value = "127.0.0.1:1080")]
         socks: String,
-        #[structopt(long, default_value = "127.0.0.1:9807")]
+        #[arg(long, default_value = "127.0.0.1:9807")]
         target: String,
-        /// Batches (one RSS sample after each).
-        #[structopt(long, default_value = "10")]
+        #[arg(long, default_value = "10")]
         batches: usize,
-        /// socks5 connections per batch.
-        #[structopt(long, default_value = "500")]
+        #[arg(long, default_value = "500")]
         batch_size: usize,
-        /// Parallel in-flight connections (1 = serial).
-        #[structopt(long, default_value = "1")]
+        #[arg(long, default_value = "1")]
         concurrency: usize,
-        #[structopt(long, default_value = "64")]
+        #[arg(long, default_value = "64")]
         ping_bytes: usize,
-        /// Seconds to let teardown settle before sampling.
-        #[structopt(long = "settle", default_value = "2")]
+        #[arg(long = "settle", default_value = "2")]
         settle_secs: u64,
-        /// Server pid to sample (RSS / fd / threads) after each batch.
-        #[structopt(long)]
+        #[arg(long)]
         sample_pid: Option<u32>,
-        /// Fraction of iterations dropped right after CONNECT succeeds
-        /// (abandoned-relay teardown churn), 0.0-1.0.
-        #[structopt(long = "abandon", default_value = "0.0")]
+        #[arg(long = "abandon", default_value = "0.0")]
         abandon_rate: f64,
-        /// Fraction of iterations aimed at a closed port (server-side
-        /// open-remote failure churn), 0.0-1.0.
-        #[structopt(long = "unreachable", default_value = "0.0")]
+        #[arg(long = "unreachable", default_value = "0.0")]
         unreachable_rate: f64,
-        /// Target is the server-side UDP magic relay (magicalane-udp):
-        /// each iteration writes a valid [dst][datagram] frame pair
-        /// instead of a framed ping (exercises UdpFramedStream churn).
-        #[structopt(long)]
+        #[arg(long)]
         udp_magic: bool,
-        /// Target is the server-side DNS magic relay (magicalane-dns):
-        /// each iteration writes one raw DNS query and reads the reply.
-        #[structopt(long)]
+        #[arg(long)]
         dns_magic: bool,
-        #[structopt(long)]
+        #[arg(long)]
         pairs: bool,
     },
     /// Drive the benchmark through the socks5 client.
     Run {
-        #[structopt(long, default_value = "127.0.0.1:1080")]
+        #[arg(long, default_value = "127.0.0.1:1080")]
         socks: String,
-        /// SOCKS5 CONNECT target (domain:port, resolved remotely).
-        #[structopt(long, default_value = "bench:9807")]
+        #[arg(long, default_value = "bench:9807")]
         target: String,
-        /// Print machine-readable key=value lines instead of a report.
-        #[structopt(long)]
+        #[arg(long)]
         pairs: bool,
-        #[structopt(long, default_value = "50")]
+        #[arg(long, default_value = "50")]
         pings: usize,
-        #[structopt(long, default_value = "20")]
+        #[arg(long, default_value = "20")]
         connects: usize,
-        #[structopt(long, default_value = "16")]
+        #[arg(long, default_value = "16")]
         conc_conns: usize,
-        #[structopt(long, default_value = "20")]
+        #[arg(long, default_value = "20")]
         conc_pings: usize,
-        /// Download bytes (64 MiB).
-        #[structopt(long, default_value = "67108864")]
+        #[arg(long, default_value = "67108864")]
         dl_bytes: usize,
-        /// Upload bytes (32 MiB).
-        #[structopt(long, default_value = "33554432")]
+        #[arg(long, default_value = "33554432")]
         ul_bytes: usize,
-        /// Parallel download connections for the aggregate metric.
-        #[structopt(long, default_value = "4")]
+        #[arg(long, default_value = "4")]
         dl_par: usize,
-        /// Measure foreground RTT while a saturating download runs
-        /// (bufferbloat / usability test).
-        #[structopt(long)]
+        #[arg(long)]
         under_load: bool,
-        /// Download bytes per saturator chunk in under-load mode.
-        #[structopt(long, default_value = "8388608")]
+        #[arg(long, default_value = "8388608")]
         load_chunk: usize,
     },
 }
 
 fn main() -> anyhow::Result<()> {
-    let cmd = Cmd::from_args();
+    let cmd = Cmd::parse();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
@@ -354,7 +324,7 @@ async fn serve(http: u16, tcp: u16, udp: u16) -> anyhow::Result<()> {
             }
         });
     }
-    futures::future::pending::<()>().await;
+    std::future::pending::<()>().await;
     #[allow(unreachable_code)]
     Ok(())
 }
@@ -400,10 +370,10 @@ async fn handle_http(mut s: TcpStream) -> io::Result<()> {
     let path = parts.next().unwrap_or("").to_string();
     let mut content_length = 0usize;
     for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("content-length") {
-                content_length = v.trim().parse().unwrap_or(0);
-            }
+        if let Some((k, v)) = line.split_once(':')
+            && k.trim().eq_ignore_ascii_case("content-length")
+        {
+            content_length = v.trim().parse().unwrap_or(0);
         }
     }
     // read body
@@ -522,7 +492,7 @@ async fn ping_rtt(
     scratch: &mut Vec<u8>,
 ) -> io::Result<Duration> {
     scratch.resize(size, 0);
-    rand::thread_rng().fill(scratch.as_mut_slice());
+    rand::fill(scratch.as_mut_slice());
     scratch[0] = 0x01;
     let start = Instant::now();
     write_frame(stream, scratch).await?;
@@ -875,7 +845,7 @@ async fn churn_one(
         return true; // drop right after CONNECT succeeds
     }
     let mut scratch = vec![0u8; ping_bytes];
-    thread_rng().fill(scratch.as_mut_slice());
+    rand::fill(scratch.as_mut_slice());
     scratch[0] = 0x01;
     let ok = matches!(write_frame(&mut s, &scratch).await, Ok(()));
     ok && matches!(read_frame(&mut s).await, Ok(f) if f.len() == ping_bytes)
@@ -959,13 +929,10 @@ async fn churn(
                 let mut ok = 0usize;
                 let mut err = 0usize;
                 for _ in 0..per_worker {
-                    let (unreachable, abandon) = {
-                        let mut rng = thread_rng();
-                        (
-                            rng.gen_bool(unreachable_rate.clamp(0.0, 1.0)),
-                            rng.gen_bool(abandon_rate.clamp(0.0, 1.0)) && !udp_magic && !dns_magic,
-                        )
-                    };
+                    let (unreachable, abandon) = (
+                        rand::random_bool(unreachable_rate.clamp(0.0, 1.0)),
+                        rand::random_bool(abandon_rate.clamp(0.0, 1.0)) && !udp_magic && !dns_magic,
+                    );
                     let tgt = if unreachable {
                         UNREACHABLE_TARGET
                     } else {

@@ -80,7 +80,7 @@ impl ClientActorHndler {
         tuning: Option<QuicTuning>,
     ) -> Result<Self> {
         let roots = crate::build_root_store(cert_path.as_deref(), ca_pem.as_deref())?;
-        let mut tls_config = rustls::ClientConfig::builder()
+        let mut tls_config = crate::tls_client_config_builder()
             .with_root_certificates(roots)
             .with_no_client_auth();
         tls_config.alpn_protocols = crate::ALPN_QUIC.iter().map(|p| p.to_vec()).collect();
@@ -98,7 +98,7 @@ impl ClientActorHndler {
         };
         trace!(
             "Connect remote: {:?}, server name: {:?}",
-            &remote_addr, &server_name
+            remote_addr, server_name
         );
 
         let bind = SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0);
@@ -136,8 +136,7 @@ impl ClientActorHndler {
     }
 
     /// Open a new relay stream to `addr`, (re)connecting and authenticating as needed.
-    /// Consumes `self` (a cheap handle) so the returned future is 'static.
-    pub async fn open_bi(self, addr: Addr) -> io::Result<super::stream::QuicStream> {
+    pub async fn open_bi(&self, addr: Addr) -> io::Result<super::stream::QuicStream> {
         self.inner.open_relay(addr).await
     }
 }
@@ -157,7 +156,7 @@ impl ClientInner {
         let connecting = self.endpoint.connect(self.remote_addr, &self.server_name)?;
         let conn = match tokio::time::timeout(HANDSHAKE_TIMEOUT, connecting).await {
             Ok(Ok(conn)) => conn,
-            Ok(Err(e)) => return Err(Error::QuinnConnectionError(e)),
+            Ok(Err(e)) => return Err(Error::from(e)),
             Err(_) => return Err(Error::ConnectTimeout),
         };
         stream::authenticate(&conn, &self.passwd).await?;
@@ -207,10 +206,10 @@ impl ClientInner {
                     "relay open to {addr:?} failed on a dead connection: {e:?}; retrying fresh"
                 );
                 let mut guard = self.conn.lock().await;
-                if let (Some(cached), Some(failed)) = (guard.as_ref(), conn.as_ref()) {
-                    if cached.stable_id() == failed.stable_id() {
-                        *guard = None;
-                    }
+                if let (Some(cached), Some(failed)) = (guard.as_ref(), conn.as_ref())
+                    && cached.stable_id() == failed.stable_id()
+                {
+                    *guard = None;
                 }
                 drop(guard);
                 self.open_relay_attempt(&addr).await.1.map_err(describe)
@@ -255,18 +254,19 @@ async fn open_bounded(
 /// about this one stream (slow or unreachable destination, stream cap:
 /// the connection is fine and must be kept).
 fn is_connection_level(e: &Error) -> bool {
-    matches!(
-        e,
+    match e {
         Error::QuinnConnectionError(_)
-            | Error::QuinnConnectingError(_)
-            | Error::ConnectionStalled
-            | Error::ConnectTimeout
-            | Error::QuinnWriteError(quinn::WriteError::ConnectionLost(_))
-            | Error::QuinnReadError(quinn::ReadError::ConnectionLost(_))
-            | Error::QuinnReadExactError(quinn::ReadExactError::ReadError(
-                quinn::ReadError::ConnectionLost(_)
-            ))
-    )
+        | Error::QuinnConnectingError(_)
+        | Error::ConnectionStalled
+        | Error::ConnectTimeout => true,
+        Error::QuinnWriteError(we) => matches!(**we, quinn::WriteError::ConnectionLost(_)),
+        Error::QuinnReadError(re) => matches!(**re, quinn::ReadError::ConnectionLost(_)),
+        Error::QuinnReadExactError(re) => matches!(
+            **re,
+            quinn::ReadExactError::ReadError(quinn::ReadError::ConnectionLost(_))
+        ),
+        _ => false,
+    }
 }
 
 /// Kept for API compatibility with previous versions.
@@ -281,15 +281,15 @@ mod tests {
     #[test]
     fn only_connection_level_failures_discard_the_connection() {
         let lost = |e: quinn::ConnectionError| {
-            Error::QuinnReadExactError(quinn::ReadExactError::ReadError(
+            Error::from(quinn::ReadExactError::ReadError(
                 quinn::ReadError::ConnectionLost(e),
             ))
         };
         assert!(is_connection_level(&lost(quinn::ConnectionError::TimedOut)));
-        assert!(is_connection_level(&Error::QuinnConnectionError(
+        assert!(is_connection_level(&Error::from(
             quinn::ConnectionError::LocallyClosed
         )));
-        assert!(is_connection_level(&Error::QuinnWriteError(
+        assert!(is_connection_level(&Error::from(
             quinn::WriteError::ConnectionLost(quinn::ConnectionError::Reset)
         )));
         // Nothing received for a whole relay-open window: stalled path.
@@ -299,10 +299,10 @@ mod tests {
         // got reset, or the handshake timed out — the connection is fine.
         assert!(!is_connection_level(&Error::RelayOpenTimeout));
         assert!(!is_connection_level(&Error::OpenRemoteAddrError));
-        assert!(!is_connection_level(&Error::QuinnReadExactError(
+        assert!(!is_connection_level(&Error::from(
             quinn::ReadExactError::ReadError(quinn::ReadError::Reset(0u32.into()))
         )));
-        assert!(!is_connection_level(&Error::QuinnWriteError(
+        assert!(!is_connection_level(&Error::from(
             quinn::WriteError::Stopped(0u32.into())
         )));
     }

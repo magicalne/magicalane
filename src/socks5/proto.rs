@@ -203,6 +203,14 @@ impl Addr {
             }
         }
     }
+
+    /// Encode into a stack-allocated `[u8; 259]` buffer and return the byte length.
+    #[inline]
+    pub fn encode_to_array(&self, out: &mut [u8; 259]) -> usize {
+        let mut slice: &mut [u8] = &mut out[..];
+        self.encode(&mut slice);
+        259 - slice.len()
+    }
 }
 
 pub enum Reply {

@@ -22,7 +22,6 @@ import (
 	"tailscale.com/ipn"
 	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/tailcfg"
-	"tailscale.com/tsnet"
 )
 
 type startResp struct {
@@ -56,6 +55,7 @@ type statusDTO struct {
 	MagicDNSSuffix  string    `json:"magicDnsSuffix"`
 	TailnetName     string    `json:"tailnetName"`
 	AcceptedSubnets []string  `json:"acceptedSubnets"`
+	Health          []string  `json:"health"`
 	Peers           []peerDTO `json:"peers"`
 	SocksPort       int       `json:"socksPort"`
 	UdpPort         int       `json:"udpPort"`
@@ -74,7 +74,7 @@ type pingResp struct {
 var (
 	envOnce       sync.Once
 	tsMu          sync.Mutex
-	activeSrv     *tsnet.Server
+	activeSrv     *tsNode
 	activeState   string
 	closeSocks    func()
 	closeUdp      func()
@@ -139,6 +139,8 @@ func tsnet_init_env(stateDirC *C.char, cacheDirC *C.char) {
 			_ = os.Setenv("TS_LOGS_DIR", cacheDir)
 		}
 		_ = os.Setenv("TS_NO_LOGS_NO_SUPPORT", "true")
+		ensureControlProxy()
+		tsLogf("env initialized stateDir=%q", stateDir)
 	})
 }
 
@@ -158,6 +160,8 @@ func tsnet_start(
 	controlURL := strings.TrimSpace(C.GoString(controlURLC))
 	wantSubnets := acceptSubnetsC != 0
 
+	ensureControlProxy()
+
 	tsMu.Lock()
 	defer tsMu.Unlock()
 	stopLocked()
@@ -174,13 +178,14 @@ func tsnet_start(
 	if hostname == "" {
 		hostname = "magicalane-android"
 	}
-	srv := &tsnet.Server{
-		Dir:        stateDir,
-		Hostname:   hostname,
-		AuthKey:    authKey,
-		ControlURL: controlURL,
-		Logf:       func(format string, args ...any) {},
-		UserLogf:   func(format string, args ...any) {},
+	tsLogf("starting tsnet hostname=%q controlURL=%q hasAuthKey=%v acceptSubnets=%v", hostname, controlURL, authKey != "", wantSubnets)
+	srv := &tsNode{
+		Dir:           stateDir,
+		Hostname:      hostname,
+		AuthKey:       authKey,
+		ControlURL:    controlURL,
+		AcceptSubnets: wantSubnets,
+		Logf:          tsLogf,
 	}
 	activeSrv = srv
 	activeState = stateDir
@@ -217,9 +222,10 @@ func tsnet_start(
 	ctx, cancel := context.WithCancel(context.Background())
 	watchCancel = cancel
 
-	go func(s *tsnet.Server, sub bool) {
+	go func(s *tsNode, sub bool) {
 		defer func() {
 			if r := recover(); r != nil {
+				tsLogLevel("ERROR", "tsnet panic: %v", r)
 				tsMu.Lock()
 				if activeSrv == s {
 					lastErr = fmt.Sprintf("tsnet panic: %v", r)
@@ -229,6 +235,7 @@ func tsnet_start(
 			}
 		}()
 		if err := s.Start(); err != nil {
+			tsLogLevel("ERROR", "tsnet start failed: %v", err)
 			tsMu.Lock()
 			if activeSrv == s {
 				lastErr = err.Error()
@@ -239,6 +246,7 @@ func tsnet_start(
 		}
 		lc, err := s.LocalClient()
 		if err != nil {
+			tsLogLevel("ERROR", "tsnet local client failed: %v", err)
 			tsMu.Lock()
 			if activeSrv == s {
 				lastErr = err.Error()
@@ -256,6 +264,40 @@ func tsnet_start(
 		})
 		// Trigger interactive login if needed (AuthKey handles unattended login).
 		loginTriggered := false
+		prevState := ""
+		seenHealth := map[string]bool{}
+		pollOnce := func() {
+			st, err := lc.Status(ctx)
+			if err != nil {
+				return
+			}
+			if st.BackendState != prevState {
+				tsLogf("state transition: %q -> %q", prevState, st.BackendState)
+				prevState = st.BackendState
+			}
+			currentHealth := map[string]bool{}
+			for _, h := range st.Health {
+				currentHealth[h] = true
+				if !seenHealth[h] {
+					tsLogLevel("WARN", "health: %s", h)
+				}
+			}
+			seenHealth = currentHealth
+			if st.BackendState == "NeedsLogin" && st.AuthURL == "" && s.AuthKey == "" && !loginTriggered {
+				loginTriggered = true
+				_ = lc.StartLoginInteractive(ctx)
+			}
+			tsMu.Lock()
+			if activeSrv == s {
+				lastStatus = st
+				if st.BackendState == "Running" {
+					lastErr = ""
+				}
+			}
+			tsMu.Unlock()
+		}
+
+		pollOnce()
 		ticker := time.NewTicker(1 * time.Second)
 		defer ticker.Stop()
 		for {
@@ -263,22 +305,7 @@ func tsnet_start(
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				st, err := lc.Status(ctx)
-				if err != nil {
-					continue
-				}
-				if st.BackendState == "NeedsLogin" && st.AuthURL == "" && s.AuthKey == "" && !loginTriggered {
-					loginTriggered = true
-					_ = lc.StartLoginInteractive(ctx)
-				}
-				tsMu.Lock()
-				if activeSrv == s {
-					lastStatus = st
-					if st.BackendState == "Running" {
-						lastErr = ""
-					}
-				}
-				tsMu.Unlock()
+				pollOnce()
 			}
 		}
 	}(srv, wantSubnets)
@@ -294,6 +321,7 @@ func tsnet_start(
 
 //export tsnet_stop
 func tsnet_stop() C.int {
+	tsLogf("stopping tsnet")
 	tsMu.Lock()
 	defer tsMu.Unlock()
 	stopLocked()
@@ -302,6 +330,7 @@ func tsnet_stop() C.int {
 
 //export tsnet_logout
 func tsnet_logout() C.int {
+	tsLogf("logging out tsnet")
 	tsMu.Lock()
 	srv := activeSrv
 	tsMu.Unlock()
@@ -337,7 +366,7 @@ func tsnet_status_json() *C.char {
 		if errStr != "" {
 			state = "Error"
 		}
-		return toCJSON(statusDTO{BackendState: state, Error: errStr})
+		return toCJSON(statusDTO{BackendState: state, Health: []string{}, Error: errStr})
 	}
 	if st == nil {
 		state := "Starting"
@@ -346,6 +375,7 @@ func tsnet_status_json() *C.char {
 		}
 		return toCJSON(statusDTO{
 			BackendState: state,
+			Health:       []string{},
 			SocksPort:    sp,
 			UdpPort:      up,
 			DnsPort:      dp,
@@ -354,6 +384,8 @@ func tsnet_status_json() *C.char {
 		})
 	}
 
+	health := make([]string, len(st.Health))
+	copy(health, st.Health)
 	dto := statusDTO{
 		BackendState:    st.BackendState,
 		Running:         st.BackendState == "Running",
@@ -361,6 +393,7 @@ func tsnet_status_json() *C.char {
 		SelfIPs:         []string{},
 		MagicDNSSuffix:  st.MagicDNSSuffix,
 		AcceptedSubnets: []string{},
+		Health:          health,
 		Peers:           []peerDTO{},
 		SocksPort:       sp,
 		UdpPort:         up,
@@ -421,6 +454,16 @@ func tsnet_status_json() *C.char {
 //export tsnet_update_interfaces
 func tsnet_update_interfaces(rawJSON *C.char) {
 	UpdateInterfacesJSON(C.GoString(rawJSON))
+}
+
+//export tsnet_set_upstream_proxy
+func tsnet_set_upstream_proxy(port C.int, userC *C.char, passC *C.char) {
+	SetUpstreamProxy(int(port), C.GoString(userC), C.GoString(passC))
+}
+
+//export tsnet_get_logs_json
+func tsnet_get_logs_json(limit C.int) *C.char {
+	return toCJSON(getTsLogs(int(limit)))
 }
 
 //export tsnet_ping_peer

@@ -51,6 +51,8 @@ class MagicalaneVpnService : VpnService() {
     private var tunPfd: ParcelFileDescriptor? = null
     private var notifJob: Job? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private val netLock = Any()
+    private val availableNetworks = linkedSetOf<Network>()
     private var lastNetwork: Network? = null
     private var lastDns: List<String> = emptyList()
     @Volatile
@@ -96,7 +98,7 @@ class MagicalaneVpnService : VpnService() {
 
         // Capture real system DNS + network interfaces BEFORE establishing the TUN.
         val dnsServers = NetworkUtils.activeDnsServers(this)
-        val ifacesJson = NetworkUtils.interfacesJson()
+        val ifacesJson = NetworkUtils.interfacesJson(this)
         TailscaleBridge.updateInterfaces(ifacesJson)
 
         val builder = Builder()
@@ -167,6 +169,7 @@ class MagicalaneVpnService : VpnService() {
             return
         }
 
+        TailscaleBridge.setUpstreamProxy(resp.socksPort, resp.socksUser, resp.socksPass)
         VpnStateManager.routeViaProxyFallback = settings.tailscaleProxyFallback
         VpnStateManager.setConnected(ConnectionMode.VPN, profile.id, profile.name, resp.socksPort)
         VpnStateManager.ensurePolling { VpnStateManager.routeViaProxyFallback }
@@ -198,6 +201,7 @@ class MagicalaneVpnService : VpnService() {
         notifJob?.cancel()
         notifJob = null
         unregisterNetworkCallback()
+        TailscaleBridge.setUpstreamProxy(0, "", "")
         scope.launch {
             runCatching { tunPfd?.close() }
             tunPfd = null
@@ -223,6 +227,7 @@ class MagicalaneVpnService : VpnService() {
         if (!stopping && VpnStateManager.state.value.mode == ConnectionMode.VPN &&
             VpnStateManager.state.value.phase in setOf(TunnelPhase.CONNECTED, TunnelPhase.CONNECTING)
         ) {
+            TailscaleBridge.setUpstreamProxy(0, "", "")
             NativeCore.stop()
             VpnStateManager.setDisconnected()
         }
@@ -232,31 +237,66 @@ class MagicalaneVpnService : VpnService() {
 
     private fun registerNetworkCallback() {
         val cm = getSystemService(ConnectivityManager::class.java) ?: return
+        unregisterNetworkCallback()
+        synchronized(netLock) {
+            availableNetworks.clear()
+            lastNetwork = NetworkUtils.pickUnderlyingNetwork(cm)
+        }
         val req = NetworkRequest.Builder()
             .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
             .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
             .build()
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                if (lastNetwork != null && lastNetwork != network) {
-                    val dns = NetworkUtils.activeDnsServers(this@MagicalaneVpnService)
+                val (active, changed) = synchronized(netLock) {
+                    availableNetworks.add(network)
+                    val prev = lastNetwork
+                    val picked = NetworkUtils.pickUnderlyingNetwork(cm, candidates = availableNetworks) ?: network
+                    val didChange = prev != null && prev != picked
+                    lastNetwork = picked
+                    picked to didChange
+                }
+                if (changed) {
+                    val dns = NetworkUtils.activeDnsServers(this@MagicalaneVpnService, active)
                     lastDns = dns
                     NativeCore.updateNetwork(dns, resetConnections = true)
-                    TailscaleBridge.updateInterfaces(NetworkUtils.interfacesJson())
                 }
-                lastNetwork = network
+                TailscaleBridge.updateInterfaces(NetworkUtils.interfacesJson(this@MagicalaneVpnService, active))
             }
 
             override fun onLinkPropertiesChanged(network: Network, lp: LinkProperties) {
-                if (network != lastNetwork) return
-                val dns = lp.dnsServers
-                    .mapNotNull { it.hostAddress }
-                    .filterNot { it.startsWith("198.18.255.") }
-                if (dns.isNotEmpty() && dns != lastDns) {
-                    lastDns = dns
-                    NativeCore.updateNetwork(dns, resetConnections = false)
+                val active = synchronized(netLock) {
+                    availableNetworks.add(network)
+                    lastNetwork ?: network
                 }
-                TailscaleBridge.updateInterfaces(NetworkUtils.interfacesJson())
+                if (network == active) {
+                    val dns = lp.dnsServers
+                        .mapNotNull { it.hostAddress }
+                        .filterNot { it.startsWith("198.18.255.") }
+                    if (dns.isNotEmpty() && dns != lastDns) {
+                        lastDns = dns
+                        NativeCore.updateNetwork(dns, resetConnections = false)
+                    }
+                }
+                TailscaleBridge.updateInterfaces(NetworkUtils.interfacesJson(this@MagicalaneVpnService, active))
+            }
+
+            override fun onLost(network: Network) {
+                val (next, wasActive) = synchronized(netLock) {
+                    availableNetworks.remove(network)
+                    val wasLast = lastNetwork == network
+                    val remaining = NetworkUtils.pickUnderlyingNetwork(cm, candidates = availableNetworks)
+                    if (wasLast) {
+                        lastNetwork = remaining
+                    }
+                    remaining to wasLast
+                }
+                if (wasActive && next != null) {
+                    val dns = NetworkUtils.activeDnsServers(this@MagicalaneVpnService, next)
+                    lastDns = dns
+                    NativeCore.updateNetwork(dns, resetConnections = true)
+                }
+                TailscaleBridge.updateInterfaces(NetworkUtils.interfacesJson(this@MagicalaneVpnService, next))
             }
         }
         networkCallback = cb

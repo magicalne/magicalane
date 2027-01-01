@@ -635,7 +635,7 @@ private fun MagicalaneRoot(
                         },
                         onStopNow = { VpnStateManager.stopTailscale(settings.tailscaleProxyFallback) },
                         onLogout = { VpnStateManager.logoutTailscale(settings.tailscaleProxyFallback) },
-                        onRefresh = { VpnStateManager.refreshTailscaleStatus(settings.tailscaleProxyFallback) },
+                        onRefresh = { VpnStateManager.refreshTailscaleStatus(settings.tailscaleProxyFallback, app) },
                         onMessage = ::showMsg,
                     )
                 }

@@ -413,6 +413,10 @@ struct StartResp {
     error: Option<String>,
     #[serde(rename = "socksPort")]
     socks_port: u16,
+    #[serde(rename = "socksUser")]
+    socks_user: Option<String>,
+    #[serde(rename = "socksPass")]
+    socks_pass: Option<String>,
     #[serde(rename = "serverIps")]
     server_ips: Vec<String>,
 }
@@ -1029,12 +1033,19 @@ pub extern "system" fn Java_com_magicalane_android_core_NativeCore_nativeStartVp
     let resp = match res {
         Ok((sess, ips)) => {
             let port = sess.socks_port;
+            let (socks_user, socks_pass) = sess
+                .socks5_auth
+                .clone()
+                .map(|(u, p)| (Some(u), Some(p)))
+                .unwrap_or((None, None));
             *global_err().lock().unwrap() = None;
             *session_slot().lock().unwrap() = Some(sess);
             StartResp {
                 ok: true,
                 error: None,
                 socks_port: port,
+                socks_user,
+                socks_pass,
                 server_ips: ips,
             }
         }
@@ -1048,6 +1059,8 @@ pub extern "system" fn Java_com_magicalane_android_core_NativeCore_nativeStartVp
                 ok: false,
                 error: Some(e),
                 socks_port: 0,
+                socks_user: None,
+                socks_pass: None,
                 server_ips: vec![],
             }
         }
@@ -1091,12 +1104,19 @@ pub extern "system" fn Java_com_magicalane_android_core_NativeCore_nativeStartLo
     let resp = match res {
         Ok((sess, ips)) => {
             let port = sess.socks_port;
+            let (socks_user, socks_pass) = sess
+                .socks5_auth
+                .clone()
+                .map(|(u, p)| (Some(u), Some(p)))
+                .unwrap_or((None, None));
             *global_err().lock().unwrap() = None;
             *session_slot().lock().unwrap() = Some(sess);
             StartResp {
                 ok: true,
                 error: None,
                 socks_port: port,
+                socks_user,
+                socks_pass,
                 server_ips: ips,
             }
         }
@@ -1107,6 +1127,8 @@ pub extern "system" fn Java_com_magicalane_android_core_NativeCore_nativeStartLo
                 ok: false,
                 error: Some(e),
                 socks_port: 0,
+                socks_user: None,
+                socks_pass: None,
                 server_ips: vec![],
             }
         }

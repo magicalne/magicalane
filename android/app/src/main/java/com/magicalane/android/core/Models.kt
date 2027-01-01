@@ -61,6 +61,8 @@ data class StartResponse(
     val ok: Boolean = false,
     val error: String? = null,
     val socksPort: Int = 0,
+    val socksUser: String = "",
+    val socksPass: String = "",
     val serverIps: List<String> = emptyList(),
 )
 
@@ -157,6 +159,7 @@ data class TailscaleStatus(
     val magicDnsSuffix: String = "",
     val tailnetName: String = "",
     val acceptedSubnets: List<String> = emptyList(),
+    val health: List<String> = emptyList(),
     val peers: List<TailscalePeer> = emptyList(),
     val socksPort: Int = 0,
     val udpPort: Int = 0,

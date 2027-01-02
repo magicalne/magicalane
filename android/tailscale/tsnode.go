@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"net"
@@ -9,6 +11,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -30,19 +33,75 @@ import (
 	"tailscale.com/wgengine/netstack"
 )
 
+const authKeyHashFile = "registered_authkey.sha256"
+
 type closeOnErrorPool []func()
 
 func (p *closeOnErrorPool) add(c io.Closer)   { *p = append(*p, func() { _ = c.Close() }) }
 func (p *closeOnErrorPool) addFunc(fn func()) { *p = append(*p, fn) }
-func (p closeOnErrorPool) closeAll() {
-	for i := len(p) - 1; i >= 0; i-- {
-		p[i]()
+func (p *closeOnErrorPool) closeAll() {
+	for i := len(*p) - 1; i >= 0; i-- {
+		(*p)[i]()
 	}
 }
-func (p closeOnErrorPool) closeAllIfError(errp *error) {
+func (p *closeOnErrorPool) closeAllIfError(errp *error) {
 	if *errp != nil {
 		p.closeAll()
 	}
+}
+
+func normalizeControlURL(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		s = ipn.DefaultControlURL
+	}
+	return strings.TrimRight(strings.ToLower(s), "/")
+}
+
+func sameControlURL(a, b string) bool {
+	return normalizeControlURL(a) == normalizeControlURL(b)
+}
+
+func selectStartAuthKey(lb *ipnlocal.LocalBackend, desiredControlURL, configuredAuthKey string) (authKey string, reusingPersisted bool) {
+	if configuredAuthKey == "" {
+		return "", false
+	}
+	oldPrefs := lb.Prefs()
+	if !lb.NodeKey().IsZero() && oldPrefs.Valid() && !oldPrefs.LoggedOut() &&
+		sameControlURL(oldPrefs.ControlURLOrDefault(), desiredControlURL) {
+		return "", true
+	}
+	return configuredAuthKey, false
+}
+
+func hashAuthKey(key string) string {
+	sum := sha256.Sum256([]byte(strings.TrimSpace(key)))
+	return hex.EncodeToString(sum[:])
+}
+
+func readRecordedAuthKeyHash(dir string) string {
+	if dir == "" {
+		return ""
+	}
+	b, err := os.ReadFile(filepath.Join(dir, authKeyHashFile))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
+}
+
+func writeRecordedAuthKeyHash(dir, authKey string) {
+	if dir == "" || strings.TrimSpace(authKey) == "" {
+		return
+	}
+	_ = os.WriteFile(filepath.Join(dir, authKeyHashFile), []byte(hashAuthKey(authKey)), 0o600)
+}
+
+func clearRecordedAuthKeyHash(dir string) {
+	if dir == "" {
+		return
+	}
+	_ = os.Remove(filepath.Join(dir, authKeyHashFile))
 }
 
 type tsNode struct {
@@ -57,6 +116,10 @@ type tsNode struct {
 	initErr          error
 	mu               sync.Mutex
 	closed           bool
+	starting         bool
+	startFinished    bool
+	startDone        chan struct{}
+	usedAuthKey      string
 	sys              *tsd.System
 	netMon           *netmon.Monitor
 	dialer           *tsdial.Dialer
@@ -83,15 +146,27 @@ func (n *tsNode) doInit() {
 }
 
 func (n *tsNode) start() (reterr error) {
-	var closePool closeOnErrorPool
-	defer closePool.closeAllIfError(&reterr)
-
 	n.mu.Lock()
 	if n.closed {
 		n.mu.Unlock()
 		return net.ErrClosed
 	}
+	n.starting = true
+	n.startDone = make(chan struct{})
+	doneCh := n.startDone
 	n.mu.Unlock()
+
+	// Registered BEFORE closePool.closeAllIfError so LIFO runs cleanup first,
+	// then marks startFinished and unblocks any concurrent Close() waiter.
+	defer func() {
+		n.mu.Lock()
+		n.startFinished = true
+		close(doneCh)
+		n.mu.Unlock()
+	}()
+
+	var closePool closeOnErrorPool
+	defer closePool.closeAllIfError(&reterr)
 
 	if n.Dir == "" {
 		return fmt.Errorf("state dir is empty")
@@ -198,10 +273,14 @@ func (n *tsNode) start() (reterr error) {
 	prefs.WantRunning = true
 	prefs.ControlURL = n.ControlURL
 	prefs.RouteAll = n.AcceptSubnets
-	logf("tsnode starting hostname=%q controlURL=%q hasAuthKey=%v acceptSubnets=%v", hostname, n.ControlURL, n.AuthKey != "", n.AcceptSubnets)
+	authKeyForStart, reusingPersisted := selectStartAuthKey(lb, prefs.ControlURLOrDefault(), n.AuthKey)
+	if reusingPersisted {
+		logf("tsnode: reusing persisted node key %s for %q (omitting stored auth key on restart)", lb.NodeKey().ShortString(), prefs.ControlURLOrDefault())
+	}
+	logf("tsnode starting hostname=%q controlURL=%q hasAuthKey=%v acceptSubnets=%v", hostname, n.ControlURL, authKeyForStart != "", n.AcceptSubnets)
 	if err := lb.Start(ipn.Options{
 		UpdatePrefs: prefs,
-		AuthKey:     n.AuthKey,
+		AuthKey:     authKeyForStart,
 	}); err != nil {
 		return fmt.Errorf("starting backend: %w", err)
 	}
@@ -230,6 +309,7 @@ func (n *tsNode) start() (reterr error) {
 		n.mu.Unlock()
 		return net.ErrClosed
 	}
+	n.usedAuthKey = authKeyForStart
 	n.sys = sys
 	n.netMon = mon
 	n.dialer = dialer
@@ -346,13 +426,67 @@ func (n *tsNode) InjectNetChange() {
 	}
 }
 
+func (n *tsNode) UsedAuthKey() string {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.usedAuthKey
+}
+
+func (n *tsNode) ReauthWithAuthKey(ctx context.Context, authKey string) error {
+	n.mu.Lock()
+	lb := n.lb
+	closed := n.closed
+	hostname := n.Hostname
+	controlURL := n.ControlURL
+	acceptSubnets := n.AcceptSubnets
+	shutdownCtx := n.shutdownCtx
+	if closed || lb == nil {
+		n.mu.Unlock()
+		return net.ErrClosed
+	}
+	n.usedAuthKey = authKey
+	n.mu.Unlock()
+
+	if hostname == "" {
+		hostname = "magicalane-android"
+	}
+	prefs := ipn.NewPrefs()
+	prefs.Hostname = hostname
+	prefs.WantRunning = true
+	prefs.ControlURL = controlURL
+	prefs.RouteAll = acceptSubnets
+	if err := lb.Start(ipn.Options{
+		UpdatePrefs: prefs,
+		AuthKey:     authKey,
+	}); err != nil {
+		return err
+	}
+	loginCtx := ctx
+	if shutdownCtx != nil {
+		loginCtx = shutdownCtx
+	}
+	if lb.State() == ipn.NeedsLogin {
+		return lb.StartLoginInteractive(loginCtx)
+	}
+	return nil
+}
+
 func (n *tsNode) Close() error {
 	n.mu.Lock()
-	if n.closed {
-		n.mu.Unlock()
+	alreadyClosed := n.closed
+	n.closed = true
+	waiting := n.starting && !n.startFinished
+	done := n.startDone
+	n.mu.Unlock()
+
+	if waiting && done != nil {
+		<-done
+	}
+	if alreadyClosed {
 		return nil
 	}
-	n.closed = true
+
+	n.mu.Lock()
 	mon := n.netMon
 	ns := n.netstack
 	lb := n.lb

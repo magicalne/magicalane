@@ -13,8 +13,12 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import com.magicalane.android.ui.screens.applyVisualEditsToToml
 import com.magicalane.android.ui.screens.mergeLogLines
+import com.magicalane.android.ui.screens.resolveTailscaleStatusLabel
 import com.magicalane.android.vpn.InterfaceSnapshot
 import com.magicalane.android.vpn.NetworkUtils
+import com.magicalane.android.vpn.TailscaleLaunchConfig
+import com.magicalane.android.vpn.isTailscaleLoginError
+import com.magicalane.android.vpn.shouldKeepExistingTailscale
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -255,5 +259,54 @@ class ProfileAndUtilsTest {
             listOf("[10:00:03] [ERROR] core: dial failed"),
             mergeLogLines(rustLogs, tsLogs, "ERROR"),
         )
+    }
+
+    @Test
+    fun resolveTailscaleStatusLabelSurfacesAuthErrors() {
+        val loginErr = TailscaleStatus(
+            backendState = "NoState",
+            running = false,
+            socksPort = 44841,
+            health = listOf("You are logged out. The last login error was: invalid pre auth key"),
+        )
+        assertTrue(isTailscaleLoginError(loginErr))
+        assertEquals("Auth Error", resolveTailscaleStatusLabel(loginErr, starting = false))
+        assertEquals("Auth Error", resolveTailscaleStatusLabel(loginErr, starting = true))
+
+        val warmingUp = TailscaleStatus(
+            backendState = "NoState",
+            running = false,
+            socksPort = 44841,
+            health = listOf("Tailscale is starting. Please wait."),
+        )
+        assertFalse(isTailscaleLoginError(warmingUp))
+        assertEquals("Connecting", resolveTailscaleStatusLabel(warmingUp, starting = false))
+
+        assertEquals("Running", resolveTailscaleStatusLabel(TailscaleStatus(backendState = "Running", running = true, socksPort = 44841), starting = false))
+        assertEquals("Needs Login", resolveTailscaleStatusLabel(TailscaleStatus(backendState = "NeedsLogin", authUrl = "https://login.example", socksPort = 44841), starting = false))
+        assertEquals("Error", resolveTailscaleStatusLabel(TailscaleStatus(backendState = "Error", error = "boom"), starting = false))
+        assertEquals("Stopped", resolveTailscaleStatusLabel(TailscaleStatus(backendState = "Stopped"), starting = false))
+    }
+
+    @Test
+    fun shouldKeepExistingTailscaleChecksPortsConfigAndHealth() {
+        val cfg = TailscaleLaunchConfig(hostname = "pixel-9", controlUrl = "https://hs.example.com", acceptSubnets = true)
+        val running = TailscaleStatus(backendState = "Running", running = true, socksPort = 44841)
+        val connecting = TailscaleStatus(backendState = "NoState", running = false, socksPort = 44841)
+        val authErr = TailscaleStatus(
+            backendState = "NoState",
+            running = false,
+            socksPort = 44841,
+            health = listOf("You are logged out. The last login error was: invalid pre auth key"),
+        )
+
+        assertTrue(shouldKeepExistingTailscale(running, cfg, cfg))
+        assertTrue(shouldKeepExistingTailscale(connecting, cfg, cfg))
+        assertFalse(shouldKeepExistingTailscale(authErr, cfg, cfg))
+        assertFalse(shouldKeepExistingTailscale(running.copy(socksPort = 0), cfg, cfg))
+        assertFalse(shouldKeepExistingTailscale(running, null, cfg))
+        assertFalse(shouldKeepExistingTailscale(running, cfg, cfg.copy(controlUrl = "https://other.example.com")))
+        assertFalse(shouldKeepExistingTailscale(running, cfg, cfg.copy(acceptSubnets = false)))
+        assertFalse(shouldKeepExistingTailscale(TailscaleStatus(backendState = "Stopped", socksPort = 44841), cfg, cfg))
     }
 }

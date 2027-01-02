@@ -148,7 +148,7 @@ impl TailscaleBridgeState {
         if d.is_empty() {
             return false;
         }
-        if d == "ts.net" || d.ends_with(".ts.net") {
+        if d.ends_with(".ts.net") {
             return true;
         }
         if let Some(suf) = &self.magic_dns_suffix {
@@ -156,7 +156,7 @@ impl TailscaleBridgeState {
                 .trim_end_matches('.')
                 .trim_start_matches('.')
                 .to_ascii_lowercase();
-            if !s.is_empty() && (d == s || d.ends_with(&format!(".{s}"))) {
+            if !s.is_empty() && d.ends_with(&format!(".{s}")) {
                 return true;
             }
         }
@@ -1972,9 +1972,17 @@ mod tests {
         assert!(!ts.is_tailnet_ip("1.1.1.1".parse().unwrap()));
 
         assert!(ts.is_tailnet_domain("box.ts.net"));
+        assert!(!ts.is_tailnet_domain("ts.net"));
         assert!(ts.is_tailnet_domain("nas.mytailnet.ts.net."));
         assert!(ts.is_tailnet_domain("NAS"));
         assert!(!ts.is_tailnet_domain("example.com"));
+
+        let same_host_suffix = TailscaleBridgeState {
+            magic_dns_suffix: Some("magicalane.duckdns.org".into()),
+            ..Default::default()
+        };
+        assert!(!same_host_suffix.is_tailnet_domain("magicalane.duckdns.org"));
+        assert!(same_host_suffix.is_tailnet_domain("nas.magicalane.duckdns.org"));
     }
 
     #[test]

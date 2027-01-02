@@ -74,9 +74,19 @@ import com.magicalane.android.ui.theme.BrandAmber
 import com.magicalane.android.ui.theme.BrandCyan
 import com.magicalane.android.ui.theme.BrandEmerald
 import com.magicalane.android.ui.theme.BrandRose
+import com.magicalane.android.vpn.isTailscaleLoginError
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+internal fun resolveTailscaleStatusLabel(status: TailscaleStatus, starting: Boolean): String = when {
+    status.running -> "Running"
+    status.authUrl.isNotBlank() -> "Needs Login"
+    isTailscaleLoginError(status) -> "Auth Error"
+    status.backendState == "Error" -> "Error"
+    starting || status.backendState == "Starting" || (status.backendState == "NoState" && status.socksPort != 0) -> "Connecting"
+    else -> status.backendState.ifBlank { "Stopped" }
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -111,12 +121,14 @@ fun TailscaleScreen(
         }.sortedByDescending { it.online }
     }
 
-    val (pillText, pillColor) = when {
-        status.running -> "Running" to BrandEmerald
-        status.authUrl.isNotBlank() -> "Needs Login" to BrandAmber
-        starting || status.backendState == "Starting" || (status.backendState == "NoState" && status.socksPort != 0) -> "Connecting" to BrandCyan
-        status.backendState == "Error" -> "Error" to BrandRose
-        else -> status.backendState.ifBlank { "Stopped" } to MaterialTheme.colorScheme.outline
+    val loginError = isTailscaleLoginError(status)
+    val pillText = resolveTailscaleStatusLabel(status, starting)
+    val pillColor = when (pillText) {
+        "Running" -> BrandEmerald
+        "Needs Login" -> BrandAmber
+        "Connecting" -> BrandCyan
+        "Auth Error", "Error" -> BrandRose
+        else -> MaterialTheme.colorScheme.outline
     }
 
     fun copy(label: String, value: String) {
@@ -194,7 +206,7 @@ fun TailscaleScreen(
                         if (status.health.isNotEmpty()) {
                             Surface(
                                 shape = MaterialTheme.shapes.small,
-                                color = MaterialTheme.colorScheme.tertiaryContainer,
+                                color = if (loginError) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.tertiaryContainer,
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
                                 Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -202,7 +214,7 @@ fun TailscaleScreen(
                                         Text(
                                             warning,
                                             style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onTertiaryContainer,
+                                            color = if (loginError) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onTertiaryContainer,
                                         )
                                     }
                                 }
@@ -224,6 +236,11 @@ fun TailscaleScreen(
                                     Icon(Icons.AutoMirrored.Rounded.Login, contentDescription = null, modifier = Modifier.size(18.dp))
                                     Spacer(Modifier.width(6.dp))
                                     Text("Sign in with Tailscale")
+                                }
+                                OutlinedButton(onClick = onLogout) {
+                                    Icon(Icons.AutoMirrored.Rounded.Logout, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Logout")
                                 }
                             } else if (status.running || status.socksPort != 0) {
                                 OutlinedButton(onClick = onStopNow, modifier = Modifier.weight(1f)) {

@@ -66,3 +66,26 @@ func TestStatusDTOHealthSerialization(t *testing.T) {
 		t.Fatalf("unexpected decoded DTO: %+v", decoded)
 	}
 }
+
+func TestFilterHealthWarnings(t *testing.T) {
+	in := []string{
+		"Tailscale failed to fetch the DNS configuration of your device: getting OS base config is not supported",
+		"You are logged out. The last login error was: invalid pre auth key",
+		"Unable to connect to the Tailscale coordination server to synchronize the state of your tailnet.",
+	}
+	got := filterHealthWarnings(in)
+	if len(got) != 2 {
+		t.Fatalf("expected 2 warnings after filtering, got %d: %v", len(got), got)
+	}
+	for _, w := range got {
+		if strings.Contains(w, "getting OS base config is not supported") {
+			t.Fatalf("expected noopManager DNS warning to be filtered, got %q", w)
+		}
+	}
+	if !strings.Contains(got[0], "invalid pre auth key") {
+		t.Fatalf("expected login error warning to be preserved, got %q", got[0])
+	}
+	if len(filterHealthWarnings(nil)) != 0 {
+		t.Fatalf("expected empty non-nil slice for nil input")
+	}
+}

@@ -176,7 +176,7 @@ class MagicalaneVpnService : VpnService() {
 
         // Wire Tailscale (either built-in tsnet or server-side proxy fallback).
         if (settings.tailscaleEnabled) {
-            VpnStateManager.startTailscale(
+            VpnStateManager.ensureTailscaleStarted(
                 context = this,
                 hostname = settings.tailscaleHostname,
                 authKey = settings.tailscaleAuthKey,

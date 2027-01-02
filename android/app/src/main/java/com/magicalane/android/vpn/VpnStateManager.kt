@@ -19,6 +19,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.encodeToString
 
 enum class TunnelPhase {
@@ -28,6 +30,28 @@ enum class TunnelPhase {
     STOPPING,
     ERROR,
 }
+
+data class TailscaleLaunchConfig(
+    val hostname: String,
+    val controlUrl: String,
+    val acceptSubnets: Boolean,
+)
+
+internal fun isTailscaleLoginError(status: TailscaleStatus): Boolean =
+    !status.running && status.health.any {
+        it.contains("login error", ignoreCase = true) ||
+            it.contains("logged out", ignoreCase = true)
+    }
+
+internal fun shouldKeepExistingTailscale(
+    status: TailscaleStatus,
+    activeConfig: TailscaleLaunchConfig?,
+    desiredConfig: TailscaleLaunchConfig,
+): Boolean =
+    status.socksPort != 0 &&
+        !isTailscaleLoginError(status) &&
+        activeConfig == desiredConfig &&
+        (status.running || status.backendState == "Starting" || status.backendState == "NoState")
 
 data class RuntimeState(
     val phase: TunnelPhase = TunnelPhase.DISCONNECTED,
@@ -47,11 +71,15 @@ object VpnStateManager {
     private val _state = MutableStateFlow(RuntimeState())
     val state: StateFlow<RuntimeState> = _state.asStateFlow()
 
+    private val tsMutex = Mutex()
     private var pollJob: Job? = null
     private var lastTx = 0L
     private var lastRx = 0L
     private var lastSampleMs = 0L
     private var lastTsPushKey = ""
+
+    @Volatile
+    private var activeTsConfig: TailscaleLaunchConfig? = null
 
     @Volatile
     var routeViaProxyFallback: Boolean = false
@@ -144,46 +172,100 @@ object VpnStateManager {
         routeViaProxyFallback: Boolean,
     ) {
         scope.launch {
-            _state.update { it.copy(tailscaleStarting = true) }
-            TailscaleBridge.updateInterfaces(NetworkUtils.interfacesJson(context))
-            val stateDir = java.io.File(context.filesDir, "tailscale").apply { mkdirs() }.absolutePath
-            val cacheDir = java.io.File(context.cacheDir, "tailscale").apply { mkdirs() }.absolutePath
-            val resp = TailscaleBridge.start(stateDir, cacheDir, hostname, authKey, controlUrl, acceptSubnets)
-            if (!resp.ok) {
-                _state.update {
-                    it.copy(
-                        tailscaleStarting = false,
-                        tailscale = TailscaleStatus(backendState = "Error", error = resp.error),
-                    )
-                }
-                return@launch
+            tsMutex.withLock {
+                startTailscaleLocked(context, hostname, authKey, controlUrl, acceptSubnets, routeViaProxyFallback)
             }
-            val status = TailscaleBridge.getStatus()
-            _state.update { it.copy(tailscale = status, tailscaleStarting = false) }
-            pushTailscaleToCore(status, routeViaProxyFallback)
-            startPolling()
         }
+    }
+
+    fun ensureTailscaleStarted(
+        context: Context,
+        hostname: String,
+        authKey: String,
+        controlUrl: String,
+        acceptSubnets: Boolean,
+        routeViaProxyFallback: Boolean,
+    ) {
+        scope.launch {
+            tsMutex.withLock {
+                val desired = TailscaleLaunchConfig(
+                    hostname = hostname.trim(),
+                    controlUrl = controlUrl.trim(),
+                    acceptSubnets = acceptSubnets,
+                )
+                val cur = if (TailscaleBridge.isLoaded) TailscaleBridge.getStatus() else TailscaleStatus()
+                if (shouldKeepExistingTailscale(cur, activeTsConfig, desired)) {
+                    TailscaleBridge.updateInterfaces(NetworkUtils.interfacesJson(context))
+                    _state.update { it.copy(tailscale = cur, tailscaleStarting = cur.backendState == "Starting") }
+                    pushTailscaleToCore(cur, routeViaProxyFallback)
+                    startPolling()
+                    return@withLock
+                }
+                startTailscaleLocked(context, hostname, authKey, controlUrl, acceptSubnets, routeViaProxyFallback)
+            }
+        }
+    }
+
+    private suspend fun startTailscaleLocked(
+        context: Context,
+        hostname: String,
+        authKey: String,
+        controlUrl: String,
+        acceptSubnets: Boolean,
+        routeViaProxyFallback: Boolean,
+    ) {
+        val desired = TailscaleLaunchConfig(
+            hostname = hostname.trim(),
+            controlUrl = controlUrl.trim(),
+            acceptSubnets = acceptSubnets,
+        )
+        _state.update { it.copy(tailscaleStarting = true) }
+        TailscaleBridge.updateInterfaces(NetworkUtils.interfacesJson(context))
+        val stateDir = java.io.File(context.filesDir, "tailscale").apply { mkdirs() }.absolutePath
+        val cacheDir = java.io.File(context.cacheDir, "tailscale").apply { mkdirs() }.absolutePath
+        val resp = TailscaleBridge.start(stateDir, cacheDir, desired.hostname, authKey, desired.controlUrl, acceptSubnets)
+        if (!resp.ok) {
+            activeTsConfig = null
+            _state.update {
+                it.copy(
+                    tailscaleStarting = false,
+                    tailscale = TailscaleStatus(backendState = "Error", error = resp.error),
+                )
+            }
+            return
+        }
+        activeTsConfig = desired
+        val status = TailscaleBridge.getStatus()
+        _state.update { it.copy(tailscale = status, tailscaleStarting = false) }
+        pushTailscaleToCore(status, routeViaProxyFallback)
+        startPolling()
     }
 
     fun stopTailscale(routeViaProxyFallback: Boolean) {
         scope.launch {
-            TailscaleBridge.stop()
-            val stopped = TailscaleStatus(backendState = "Stopped")
-            _state.update { it.copy(tailscale = stopped, tailscaleStarting = false) }
-            lastTsPushKey = ""
-            NativeCore.updateTailscale(0, 0, 0, "[]", "", "[]", routeViaProxyFallback)
-            stopPollingIfIdle()
+            tsMutex.withLock {
+                activeTsConfig = null
+                TailscaleBridge.stop()
+                val stopped = TailscaleStatus(backendState = "Stopped")
+                _state.update { it.copy(tailscale = stopped, tailscaleStarting = false) }
+                lastTsPushKey = ""
+                NativeCore.updateTailscale(0, 0, 0, "[]", "", "[]", routeViaProxyFallback)
+                stopPollingIfIdle()
+            }
         }
     }
 
     fun logoutTailscale(routeViaProxyFallback: Boolean) {
         scope.launch {
-            TailscaleBridge.logout()
-            val stopped = TailscaleStatus(backendState = "Stopped")
-            _state.update { it.copy(tailscale = stopped, tailscaleStarting = false) }
-            lastTsPushKey = ""
-            NativeCore.updateTailscale(0, 0, 0, "[]", "", "[]", routeViaProxyFallback)
-            stopPollingIfIdle()
+            tsMutex.withLock {
+                activeTsConfig = null
+                TailscaleBridge.logout()
+                val stopped = TailscaleStatus(backendState = "Stopped")
+                _state.update { it.copy(tailscale = stopped, tailscaleStarting = false) }
+                lastTsPushKey = ""
+                NativeCore.updateTailscale(0, 0, 0, "[]", "", "[]", routeViaProxyFallback)
+                stopPollingIfIdle()
+            }
         }
     }
 

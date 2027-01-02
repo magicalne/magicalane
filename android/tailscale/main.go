@@ -97,6 +97,20 @@ func toCJSON(v any) *C.char {
 	return C.CString(string(b))
 }
 
+func filterHealthWarnings(in []string) []string {
+	if len(in) == 0 {
+		return []string{}
+	}
+	out := make([]string, 0, len(in))
+	for _, h := range in {
+		if strings.Contains(h, "getting OS base config is not supported") {
+			continue
+		}
+		out = append(out, h)
+	}
+	return out
+}
+
 func stopLocked() {
 	if watchCancel != nil {
 		watchCancel()
@@ -264,6 +278,8 @@ func tsnet_start(
 		})
 		// Trigger interactive login if needed (AuthKey handles unattended login).
 		loginTriggered := false
+		recordedAuthKey := false
+		reauthAttempted := false
 		prevState := ""
 		seenHealth := map[string]bool{}
 		pollOnce := func() {
@@ -275,17 +291,34 @@ func tsnet_start(
 				tsLogf("state transition: %q -> %q", prevState, st.BackendState)
 				prevState = st.BackendState
 			}
+			filteredHealth := filterHealthWarnings(st.Health)
 			currentHealth := map[string]bool{}
-			for _, h := range st.Health {
+			for _, h := range filteredHealth {
 				currentHealth[h] = true
 				if !seenHealth[h] {
 					tsLogLevel("WARN", "health: %s", h)
 				}
 			}
 			seenHealth = currentHealth
-			if st.BackendState == "NeedsLogin" && st.AuthURL == "" && s.AuthKey == "" && !loginTriggered {
-				loginTriggered = true
-				_ = lc.StartLoginInteractive(ctx)
+			if st.BackendState == "Running" && !recordedAuthKey && s.AuthKey != "" {
+				writeRecordedAuthKeyHash(s.Dir, s.AuthKey)
+				recordedAuthKey = true
+			}
+			if st.BackendState == "NeedsLogin" {
+				if s.UsedAuthKey() == "" && s.AuthKey != "" && !reauthAttempted {
+					if rec := readRecordedAuthKeyHash(s.Dir); rec != "" && rec != hashAuthKey(s.AuthKey) {
+						reauthAttempted = true
+						writeRecordedAuthKeyHash(s.Dir, s.AuthKey)
+						tsLogf("tsnet: stored auth key changed after NeedsLogin; re-authenticating")
+						_ = s.ReauthWithAuthKey(ctx, s.AuthKey)
+					} else if st.AuthURL == "" && !loginTriggered {
+						loginTriggered = true
+						_ = lc.StartLoginInteractive(ctx)
+					}
+				} else if st.AuthURL == "" && s.UsedAuthKey() == "" && !loginTriggered {
+					loginTriggered = true
+					_ = lc.StartLoginInteractive(ctx)
+				}
 			}
 			tsMu.Lock()
 			if activeSrv == s {
@@ -346,6 +379,7 @@ func tsnet_logout() C.int {
 	stopLocked()
 	if dir != "" {
 		_ = os.Remove(filepath.Join(dir, "tailscaled.state"))
+		clearRecordedAuthKeyHash(dir)
 	}
 	tsMu.Unlock()
 	return 1
@@ -384,8 +418,7 @@ func tsnet_status_json() *C.char {
 		})
 	}
 
-	health := make([]string, len(st.Health))
-	copy(health, st.Health)
+	health := filterHealthWarnings(st.Health)
 	dto := statusDTO{
 		BackendState:    st.BackendState,
 		Running:         st.BackendState == "Running",
